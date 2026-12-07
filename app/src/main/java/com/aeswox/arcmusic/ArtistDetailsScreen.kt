@@ -1,8 +1,17 @@
 package com.aeswox.arcmusic
 
+import com.aeswox.arcmusic.ui.animations.HeroMorphArtwork
+import com.aeswox.arcmusic.ui.animations.HeroMorphRenderScope
+import com.aeswox.arcmusic.ui.animations.HeroPainterCache
+import com.aeswox.arcmusic.ui.animations.LibraryHeroKind
+import com.aeswox.arcmusic.ui.animations.LibraryHeroSelection
 import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
+import com.aeswox.arcmusic.ui.animations.clippedBoundsInRoot
+import com.aeswox.arcmusic.ui.animations.unclippedBoundsInRoot
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -20,9 +29,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,11 +75,38 @@ fun ArtistDetailsScreen(
     onNavigateToAllTracks: (String) -> Unit = {},
     onNavigateToAllAlbums: (String) -> Unit = {},
     onNavigateToShare: (String, String) -> Unit = { _, _ -> },
-    viewModel: MusicViewModel = hiltViewModel()
+    viewModel: MusicViewModel = hiltViewModel(),
+    heroMorphScope: HeroMorphRenderScope? = null,
+    previewTitle: String? = null,
+    previewArtworkUri: String? = null,
+    previewFallbackResId: Int? = null,
+    previewPainter: androidx.compose.ui.graphics.painter.Painter? = null,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
 ) {
-    val artist by viewModel.getArtistById(artistId).collectAsState(initial = null)
-    val tracks by viewModel.getTracksByArtist(artistId).collectAsState(initial = emptyList())
-    val albums by viewModel.getAlbumsByArtist(artistId).collectAsState(initial = emptyList())
+    val initialArtist = remember(artistId) {
+        viewModel.libraryArtists.value.firstOrNull { it.id == artistId || it.name == artistId }
+    }
+    val initialTracks = remember(artistId, initialArtist) {
+        val targetArtistName = initialArtist?.name ?: artistId
+        viewModel.libraryTracks.value.filter {
+            com.aeswox.arcmusic.utils.ArtistUtils.splitArtists(it.artist).contains(targetArtistName) ||
+                com.aeswox.arcmusic.utils.ArtistUtils.splitArtists(it.albumArtist).contains(targetArtistName)
+        }
+    }
+    val initialAlbums = remember(artistId, initialArtist) {
+        val targetArtistName = initialArtist?.name ?: artistId
+        viewModel.libraryAlbums.value.filter {
+            com.aeswox.arcmusic.utils.ArtistUtils.splitArtists(it.artist).contains(targetArtistName)
+        }
+    }
+    val artistFlow = remember(artistId) { viewModel.getArtistById(artistId) }
+    val tracksFlow = remember(artistId) { viewModel.getTracksByArtist(artistId) }
+    val albumsFlow = remember(artistId) { viewModel.getAlbumsByArtist(artistId) }
+    val artist by artistFlow.collectAsState(initial = initialArtist)
+    val tracks by tracksFlow.collectAsState(initial = initialTracks)
+    val albums by albumsFlow.collectAsState(initial = initialAlbums)
     
     val isMiniPlayerVisible by viewModel.isMiniPlayerVisible.collectAsState()
     val currentlyPlaying by viewModel.currentlyPlaying.collectAsState()
@@ -81,13 +122,18 @@ fun ArtistDetailsScreen(
     )
 
     val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val effectiveImmersiveMode = if (heroMorphScope != null) true else immersiveMode
+    val resolvedArtworkUri = artist?.photoUri ?: previewArtworkUri
+    val resolvedArtworkModel: Any = resolvedArtworkUri ?: previewFallbackResId ?: ""
     val isDark = isDarkTheme()
-    val rawImmersiveColor by rememberDominantColor(artist?.photoUri, Color(0xFF211F26))
+    val rawImmersiveColor by rememberDominantColor(resolvedArtworkUri, Color(0xFF211F26))
     val immersiveColor = remember(rawImmersiveColor, isDark) { immersiveBackground(rawImmersiveColor, isDark) }
-    val baseAccent by rememberVibrantColor(artist?.photoUri, MaterialTheme.colorScheme.secondary, immersiveColor)
+    val baseAccent by rememberVibrantColor(resolvedArtworkUri, MaterialTheme.colorScheme.secondary, immersiveColor)
     val immersiveAccent = remember(baseAccent, isDark) { darkenTowardBlack(baseAccent, isDark, threshold = 0.60f, maxMix = 0.40f) }
-    LaunchedEffect(immersiveMode, immersiveColor) {
-        viewModel.setImmersiveScrimColor(if (immersiveMode) immersiveColor else null)
+    LaunchedEffect(effectiveImmersiveMode, immersiveColor, heroMorphScope?.isClosing, isHeroInteractive) {
+        if (isHeroInteractive && (heroMorphScope == null || !heroMorphScope.isClosing)) {
+            viewModel.setImmersiveScrimColor(if (effectiveImmersiveMode) immersiveColor else null)
+        }
     }
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -95,14 +141,14 @@ fun ArtistDetailsScreen(
     val headerCollapsed = rememberImmersiveHeaderSnap(
         listState = listState,
         headerRowCenter = topInset + 36.dp,
-        enabled = immersiveMode
+        enabled = effectiveImmersiveMode
     )
     val actionsVisible = rememberImmersiveHeaderActionsVisible(
         listState = listState,
-        enabled = immersiveMode
+        enabled = effectiveImmersiveMode
     )
 
-    if (artist == null) {
+    if (artist == null && heroMorphScope == null) {
         Box(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
             ArtistDetailsSkeleton(onNavigateBack = onNavigateBack)
         }
@@ -115,14 +161,19 @@ fun ArtistDetailsScreen(
         uri?.let {
             scope.launch(Dispatchers.IO) {
                 try {
-                    val inputStream = context.contentResolver.openInputStream(it)
+                    val inputStream = context.contentResolver.openInputStream(it) ?: return@launch
                     val dir = File(context.filesDir, "artist_images")
                     if (!dir.exists()) dir.mkdirs()
-                    val extension = context.contentResolver.getType(it)?.split("/")?.lastOrNull() ?: "jpg"
-                    val localFile = File(dir, "${artistId}_custom.$extension")
-                    val outputStream = FileOutputStream(localFile)
-                    inputStream?.use { input ->
-                        outputStream.use { output ->
+                    val safeArtistId = artistId.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "artist" }
+                    val extension = context.contentResolver.getType(it)
+                        ?.substringAfterLast("/")
+                        ?.substringBefore(";")
+                        ?.replace(Regex("[^a-zA-Z0-9]"), "")
+                        ?.ifBlank { "jpg" }
+                        ?: "jpg"
+                    val localFile = File(dir, "${safeArtistId}_custom.$extension")
+                    inputStream.use { input ->
+                        FileOutputStream(localFile).use { output ->
                             input.copyTo(output)
                         }
                     }
@@ -140,68 +191,120 @@ fun ArtistDetailsScreen(
         modifier = Modifier
             .fillMaxSize()
             .then(
-                if (immersiveMode) Modifier.background(immersiveColor)
+                if (effectiveImmersiveMode) Modifier.background(immersiveColor)
                 else Modifier.systemBarsPadding()
             )
     ) {
-        if (immersiveMode) {
+        if (effectiveImmersiveMode) {
             ImmersiveArtworkBackdrop(
                 listState = listState,
                 immersiveColor = immersiveColor,
-                modifier = Modifier.align(Alignment.TopCenter)
+                modifier = Modifier.align(Alignment.TopCenter),
+                openFactor = heroMorphScope?.openFactor ?: { 1f },
+                isClosing = heroMorphScope?.isClosing == true,
+                includeTopHeroScrim = heroMorphScope != null,
+                heroCropOffsetY = heroMorphScope?.heroCropOffsetY ?: { 0f },
+                bottomBlendAlpha = heroMorphScope?.bottomBlendAlpha ?: { 1f }
             ) {
-                com.aeswox.arcmusic.ui.components.ArtistImage(
-                    model = artist?.photoUri ?: "",
+                HeroMorphArtwork(
+                    model = resolvedArtworkModel,
                     contentDescription = "Artist Image",
+                    isArtist = true,
+                    previewArtworkUri = previewArtworkUri,
+                    previewPainter = previewPainter,
                     modifier = Modifier.fillMaxSize()
                 )
             }
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.physicsBounceOverscroll().fillMaxSize(),
-            contentPadding = PaddingValues(bottom = if (immersiveMode) bottomPadding + bottomInset else bottomPadding)
+            userScrollEnabled = heroMorphScope?.isClosing != true && isHeroInteractive,
+            modifier = Modifier
+                .physicsBounceOverscroll()
+                .fillMaxSize()
+                .then(
+                    if (heroMorphScope != null) {
+                        Modifier.graphicsLayer {
+                            alpha = heroMorphScope.detailAlpha()
+                            translationY = heroMorphScope.detailOffsetY()
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentPadding = PaddingValues(bottom = if (effectiveImmersiveMode) bottomPadding + bottomInset else bottomPadding)
         ) {
             item {
                 ArtistHeroSection(
                     artist = artist,
+                    previewTitle = previewTitle,
                     tracks = tracks,
                     viewModel = viewModel,
-                    immersive = immersiveMode,
+                    immersive = effectiveImmersiveMode,
                     immersiveAccent = immersiveAccent,
                     collapsed = headerCollapsed,
                     onBack = onNavigateBack
                 )
             }
-            if (immersiveMode) {
+            if (effectiveImmersiveMode) {
                 item {
                     Spacer(modifier = Modifier.height(if (albums.isEmpty()) 52.dp else 36.dp))
                 }
             }
             item {
-                ArtistAlbumsSection(albums = albums, onNavigateToAlbum = onNavigateToAlbum, onNavigateToAllAlbums = { onNavigateToAllAlbums(artistId) }, immersive = immersiveMode)
+                ArtistAlbumsSection(
+                    albums = albums,
+                    onNavigateToAlbum = onNavigateToAlbum,
+                    onNavigateToAllAlbums = { onNavigateToAllAlbums(artistId) },
+                    immersive = effectiveImmersiveMode,
+                    artistKey = artistId,
+                    hiddenHeroItemIds = hiddenHeroItemIds,
+                    isHeroInteractive = isHeroInteractive,
+                    onOpenHeroDetails = onOpenHeroDetails,
+                )
             }
             item {
-                ArtistPopularSection(tracks = tracks, viewModel = viewModel, onNavigateToAllTracks = { onNavigateToAllTracks(artistId) }, immersive = immersiveMode)
+                ArtistPopularSection(tracks = tracks, viewModel = viewModel, onNavigateToAllTracks = { onNavigateToAllTracks(artistId) }, immersive = effectiveImmersiveMode)
             }
             item {
-                ArtistAboutSection(artist = artist, immersive = immersiveMode)
+                ArtistAboutSection(artist = artist, immersive = effectiveImmersiveMode)
             }
         }
 
-        if (immersiveMode) {
+        if (effectiveImmersiveMode) {
             ImmersiveTopScrim(
                 listState = listState,
                 color = immersiveColor,
                 height = topInset + 20.dp,
-                modifier = Modifier.align(Alignment.TopCenter)
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .then(
+                        if (heroMorphScope != null) {
+                            Modifier.graphicsLayer {
+                                alpha = heroMorphScope.detailAlpha()
+                                translationY = heroMorphScope.detailOffsetY()
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
             )
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = if (immersiveMode) topInset + 16.dp else 48.dp, start = 24.dp, end = 24.dp),
+                .then(
+                    if (heroMorphScope != null) {
+                        Modifier.graphicsLayer {
+                            alpha = heroMorphScope.detailAlpha()
+                            translationY = heroMorphScope.detailOffsetY()
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(top = if (effectiveImmersiveMode) topInset + 16.dp else 48.dp, start = 24.dp, end = 24.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -210,12 +313,12 @@ fun ArtistDetailsScreen(
                     onClick = onNavigateBack,
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(if (immersiveMode) immersiveAccent.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.8f))
+                        .background(if (effectiveImmersiveMode) immersiveAccent.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.8f))
                 ) {
                     Icon(
                         imageVector = HugeIcons.ArrowLeft,
                         contentDescription = "Back",
-                        tint = if (immersiveMode) Color.White else MaterialTheme.colorScheme.onSurface
+                        tint = if (effectiveImmersiveMode) Color.White else MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -226,8 +329,8 @@ fun ArtistDetailsScreen(
                             text = "Refresh",
                             icon = Icons.Outlined.Refresh,
                             onClick = {
-                                if (artist != null) {
-                                    viewModel.refetchArtistDetails(artistId, artist!!.name)
+                                artist?.let { currentArtist ->
+                                    viewModel.refetchArtistDetails(artistId, currentArtist.name)
                                 }
                             }
                         ),
@@ -259,12 +362,26 @@ fun ArtistDetailsScreen(
                             onClick = { }
                         )
                     ),
-                    buttonBackground = if (immersiveMode) immersiveAccent.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.8f),
-                    tint = if (immersiveMode) Color.White else MaterialTheme.colorScheme.onSurface,
-                    immersive = immersiveMode,
+                    buttonBackground = if (effectiveImmersiveMode) immersiveAccent.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.8f),
+                    tint = if (effectiveImmersiveMode) Color.White else MaterialTheme.colorScheme.onSurface,
+                    immersive = effectiveImmersiveMode,
                     immersiveAccent = immersiveAccent
                 )
             }
+        }
+
+        if (heroMorphScope?.isClosing == true) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .align(Alignment.TopCenter)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = heroMorphScope.onReopenFromClosing
+                    )
+            )
         }
         
 
@@ -292,7 +409,8 @@ fun ArtistHeroSection(
     immersive: Boolean = false,
     immersiveAccent: Color = Color.Transparent,
     collapsed: Boolean = false,
-    onBack: () -> Unit = {}
+    onBack: () -> Unit = {},
+    previewTitle: String? = null,
 ) {
     Box(
         modifier = Modifier
@@ -321,7 +439,7 @@ fun ArtistHeroSection(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = artist?.name ?: "Unknown Artist",
+                            text = artist?.name ?: previewTitle ?: "Unknown Artist",
                             style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.ExtraBold),
                             color = Color.White,
                             fontSize = 40.sp,
@@ -664,8 +782,18 @@ fun ArtistTrackItem(number: Int, title: String, duration: String, qualityBadgeRe
 }
 
 @Composable
-fun ArtistAlbumsSection(albums: List<Album>, onNavigateToAlbum: (String) -> Unit, onNavigateToAllAlbums: () -> Unit = {}, immersive: Boolean = false) {
+fun ArtistAlbumsSection(
+    albums: List<Album>,
+    onNavigateToAlbum: (String) -> Unit,
+    onNavigateToAllAlbums: () -> Unit = {},
+    immersive: Boolean = false,
+    artistKey: String = "",
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
+) {
     if (albums.isEmpty()) return
+    val useHeroMorph = immersive && onOpenHeroDetails != null
     Column(modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)) {
         Column(
             modifier = Modifier
@@ -691,19 +819,39 @@ fun ArtistAlbumsSection(albums: List<Album>, onNavigateToAlbum: (String) -> Unit
         Spacer(modifier = Modifier.height(16.dp))
         
         LazyRow(
-modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
-
+            modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
+            userScrollEnabled = isHeroInteractive,
             contentPadding = PaddingValues(horizontal = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             items(albums.size) { index ->
                 val album = albums[index]
+                val heroId = "artist:$artistKey:album:${album.id}"
+                if (useHeroMorph) PreloadImmersivePalette(album.artworkUri)
                 ArtistAlbumItem(
                     title = album.title,
                     year = "${album.trackCount} tracks",
                     imageUrl = album.artworkUri ?: "",
                     immersive = immersive,
-                    onClick = { onNavigateToAlbum(album.id) }
+                    onClick = { onNavigateToAlbum(album.id) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Album,
+                                    targetId = album.id,
+                                    previewTitle = album.title,
+                                    previewArtworkUri = album.artworkUri,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds,
+                                )
+                            )
+                        }
+                    } else null,
                 )
             }
         }
@@ -712,8 +860,31 @@ modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
 }
 
 @Composable
-fun ArtistAlbumItem(title: String, year: String, imageUrl: String, immersive: Boolean = false, onClick: () -> Unit = {}) {
-    Column(modifier = Modifier.width(140.dp).jellyClick { onClick() }) {
+fun ArtistAlbumItem(
+    title: String,
+    year: String,
+    imageUrl: String,
+    immersive: Boolean = false,
+    onClick: () -> Unit = {},
+    isHeroHidden: Boolean = false,
+    interactionEnabled: Boolean = true,
+    onHeroClick: ((Rect, Rect, Float) -> Unit)? = null,
+) {
+    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val cornerRadiusPx = with(LocalDensity.current) { 20.dp.toPx() }
+    Column(
+        modifier = Modifier
+            .width(140.dp)
+            .jellyClick(enabled = interactionEnabled, showRipple = false) {
+                if (onHeroClick != null) {
+                    val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot() ?: Rect.Zero
+                    val visibleBounds = artworkCoordinates?.takeIf { it.isAttached }?.clippedBoundsInRoot() ?: bounds
+                    onHeroClick(bounds, visibleBounds, cornerRadiusPx)
+                } else {
+                    onClick()
+                }
+            }
+    ) {
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(32.dp))
@@ -724,9 +895,12 @@ fun ArtistAlbumItem(title: String, year: String, imageUrl: String, immersive: Bo
                 model = imageUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                onSuccess = { HeroPainterCache.put(imageUrl, it.painter) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f)
+                    .onGloballyPositioned { artworkCoordinates = it }
+                    .graphicsLayer { alpha = if (isHeroHidden) 0f else 1f }
                     .clip(RoundedCornerShape(20.dp))
             )
         }

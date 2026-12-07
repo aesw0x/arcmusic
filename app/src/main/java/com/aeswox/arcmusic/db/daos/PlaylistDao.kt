@@ -72,7 +72,13 @@ interface PlaylistDao {
     """)
     fun getTracksForPlaylistById(playlistId: String): Flow<List<Track>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Query("SELECT * FROM playlists WHERE name = :playlistName LIMIT 1")
+    suspend fun getRawPlaylistByName(playlistName: String): Playlist?
+
+    @Query("SELECT * FROM playlists WHERE name IN (:playlistNames)")
+    suspend fun getRawPlaylistsByNames(playlistNames: List<String>): List<Playlist>
+
+    @androidx.room.Upsert
     suspend fun insertPlaylist(playlist: Playlist)
 
     @androidx.room.Update
@@ -80,6 +86,9 @@ interface PlaylistDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlaylistTracks(playlistTracks: List<PlaylistTrack>)
+
+    @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId")
+    suspend fun deleteTracksForPlaylist(playlistId: String)
 
     @Query("SELECT * FROM playlist_tracks")
     suspend fun getAllPlaylistTracks(): List<PlaylistTrack>

@@ -108,7 +108,8 @@ fun ReceiveScreen(
             android.Manifest.permission.BLUETOOTH_CONNECT,
             android.Manifest.permission.NEARBY_WIFI_DEVICES,
             android.Manifest.permission.ACCESS_FINE_LOCATION,
-            android.Manifest.permission.ACCESS_COARSE_LOCATION
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+            android.Manifest.permission.POST_NOTIFICATIONS
         )
     } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
         permissionsList += listOf(

@@ -95,7 +95,7 @@ fun DeveloperSettingsScreen(
     onOverrideFontScaleEnabledChange: (Boolean) -> Unit = {},
     fontScale: Float = 1.0f,
     onFontScaleChange: (Float) -> Unit = {},
-    immersiveModeEnabled: Boolean = false,
+    immersiveModeEnabled: Boolean = true,
     onImmersiveModeEnabledChange: (Boolean) -> Unit = {},
     hapticsEnabled: Boolean = true,
     onHapticsEnabledChange: (Boolean) -> Unit = {},
@@ -105,6 +105,7 @@ fun DeveloperSettingsScreen(
     onNfcAlwaysListenChange: (Boolean) -> Unit = {},
     ffmpegEac3Enabled: Boolean = false,
     onFfmpegEac3EnabledChange: (Boolean) -> Unit = {},
+    onOpenArcPrism: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -576,6 +577,15 @@ fun DeveloperSettingsScreen(
                 }
             }
 
+            DeveloperCard(
+                title = "Preview Arc Prism",
+                subtitle = "Open the December year-in-sound story experience anytime",
+                icon = Icons.Outlined.GraphicEq,
+                onClick = {
+                    AppHaptics.click()
+                    onOpenArcPrism()
+                }
+            )
             Spacer(modifier = Modifier.height(32.dp))
         }
     }

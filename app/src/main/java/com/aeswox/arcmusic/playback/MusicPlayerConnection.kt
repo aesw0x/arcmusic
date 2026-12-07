@@ -3,23 +3,26 @@ package com.aeswox.arcmusic.playback
 import android.content.ComponentName
 import android.content.Context
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.aeswox.arcmusic.db.MusicRepository
 import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -83,6 +86,7 @@ class MusicPlayerConnection @Inject constructor(
     private var accumulatedPlayTimeMs: Long = 0L
     // Database ID of the current play session's row
     private var lastLoggedHistoryId: Long = -1L
+    private val playerListener = PlayerListener()
 
     init {
         val sessionToken = SessionToken(
@@ -91,9 +95,14 @@ class MusicPlayerConnection @Inject constructor(
         )
         controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
         controllerFuture.addListener({
-            val controller = controllerFuture.get()
+            val controller = try {
+                controllerFuture.get()
+            } catch (e: Exception) {
+                Log.e("MusicPlayerConnection", "Failed to bind MediaController", e)
+                return@addListener
+            }
             mediaController = controller
-            mediaController?.addListener(PlayerListener())
+            controller.addListener(playerListener)
             
             val timerManager = SleepTimerManager(scope, controller)
             sleepTimerManager = timerManager
@@ -107,12 +116,14 @@ class MusicPlayerConnection @Inject constructor(
             }
 
             // Sync initial state
-            mediaController?.let {
+            controller.let {
                 _isPlaying.value = it.isPlaying
                 _shuffleModeEnabled.value = it.shuffleModeEnabled
                 _repeatMode.value = it.repeatMode
                 _currentlyPlayingItem.value = it.currentMediaItem
                 _currentMediaItemIndex.value = it.currentMediaItemIndex
+                _currentPosition.value = it.currentPosition.coerceAtLeast(0L)
+                if (it.duration > 0) _duration.value = it.duration
                 val items = mutableListOf<MediaItem>()
                 for (i in 0 until it.mediaItemCount) {
                     items.add(it.getMediaItemAt(i))
@@ -122,22 +133,26 @@ class MusicPlayerConnection @Inject constructor(
                 _deviceMaxVolume.value = it.deviceInfo.maxVolume
                 _deviceVolume.value = it.deviceVolume
             }
+            // Poll playback position ONLY while actively playing (5Hz); lyric clock interpolates frames smoothly
             scope.launch {
-                while (isActive) {
-                    mediaController?.let { controller ->
-                        val dur = controller.duration
-                        if (dur > 0) {
-                            _duration.value = dur
+                _isPlaying.collectLatest { playing ->
+                    if (!playing) return@collectLatest
+                    while (isActive) {
+                        mediaController?.let { c ->
+                            val dur = c.duration
+                            if (dur > 0) {
+                                _duration.value = dur
+                            }
+                            if (c.isPlaying) {
+                                _currentPosition.value = c.currentPosition
+                            }
                         }
-                        if (controller.isPlaying) {
-                            _currentPosition.value = controller.currentPosition
-                        }
+                        delay(200)
                     }
-                    delay(32)
                 }
             }
 
-        }, MoreExecutors.directExecutor())
+        }, ContextCompat.getMainExecutor(context))
     }
 
     private inner class PlayerListener : Player.Listener {
@@ -155,7 +170,7 @@ class MusicPlayerConnection @Inject constructor(
                 val trackId = mediaController?.currentMediaItem?.mediaId
                 if (!trackId.isNullOrEmpty()) {
                     // Stop accumulating if we were playing
-                    if (_isPlaying.value) {
+                    if (_isPlaying.value && lastPlayStateChangeTimeMs > 0L) {
                         val now = System.currentTimeMillis()
                         accumulatedPlayTimeMs += (now - lastPlayStateChangeTimeMs)
                         lastPlayStateChangeTimeMs = now
@@ -220,14 +235,23 @@ class MusicPlayerConnection @Inject constructor(
                 if (accumulatedPlayTimeMs > 0L) {
                     val timeToSave = accumulatedPlayTimeMs
                     val historyId = lastLoggedHistoryId
-                    
+                    val isNaturalAdvance = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+
                     if (historyId != -1L) {
                         scope.launch(Dispatchers.IO) {
-                            repository.updatePlayedMsById(historyId, timeToSave)
+                            if (isNaturalAdvance) {
+                                repository.markPlayCompletedById(historyId, timeToSave)
+                            } else {
+                                repository.updatePlayedMsById(historyId, timeToSave)
+                            }
                         }
                     } else {
                         scope.launch(Dispatchers.IO) {
-                            repository.updatePlayedMs(previousId, timeToSave)
+                            if (isNaturalAdvance) {
+                                repository.markPlayCompleted(previousId, timeToSave)
+                            } else {
+                                repository.updatePlayedMs(previousId, timeToSave)
+                            }
                         }
                     }
                 }
@@ -241,11 +265,24 @@ class MusicPlayerConnection @Inject constructor(
                 lastPlayStateChangeTimeMs = if (_isPlaying.value) System.currentTimeMillis() else 0L
                 lastLoggedHistoryId = -1L
                 Log.d("PlayHistory", "Logging play start: trackId=$trackId, reason=$reason")
+                val targetTrackId = trackId
                 scope.launch(Dispatchers.IO) {
-                    val newId = repository.logPlayStart(trackId)
-                    lastLoggedHistoryId = newId
+                    val newId = repository.logPlayStart(targetTrackId)
+                    withContext(Dispatchers.Main) {
+                        if (lastLoggedMediaId == targetTrackId) {
+                            lastLoggedHistoryId = newId
+                        }
+                    }
                 }
             }
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            _currentPosition.value = newPosition.positionMs.coerceAtLeast(0L)
         }
 
         override fun onDeviceVolumeChanged(volume: Int, muted: Boolean) {
@@ -378,7 +415,13 @@ class MusicPlayerConnection @Inject constructor(
     }
 
     fun release() {
+        sleepTimerManager?.release()
+        sleepTimerManager = null
+        mediaController?.removeListener(playerListener)
         mediaController?.release()
+        mediaController = null
+        MediaController.releaseFuture(controllerFuture)
+        scope.cancel()
     }
 }
 

@@ -73,15 +73,18 @@ fun MorphingMenu(
         if (isDismissing) return
         isDismissing = true
         coroutineScope.launch {
-            animProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(
-                    dampingRatio = 1.0f,
-                    stiffness = Spring.StiffnessMediumLow
+            try {
+                animProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = 1.0f,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
                 )
-            )
-            isOpen = false
-            isDismissing = false
+            } finally {
+                isOpen = false
+                isDismissing = false
+            }
             onFinished?.invoke()
         }
     }

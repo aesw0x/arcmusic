@@ -81,9 +81,9 @@ class ImportMediaUseCase @Inject constructor(
                 }
             } else if (type == "playlist_m3u") {
                 val playlistName = metadata.optString("playlistName", "Playlist_${System.currentTimeMillis()}")
-                val sanitizedName = playlistName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                val sanitizedName = playlistName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "playlist" }
                 
-                val destDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "ArcMusic")
+                val destDir = File(context.cacheDir, "nearby_playlists")
                 if (!destDir.exists()) destDir.mkdirs()
                 
                 val m3uFile = File(destDir, "$sanitizedName.m3u")
@@ -103,18 +103,30 @@ class ImportMediaUseCase @Inject constructor(
     }
 
     suspend fun finalizeImport() {
-        // Trigger quick incremental scan for new files
-        val intent = Intent(context, com.aeswox.arcmusic.playback.MediaScannerService::class.java).apply {
-            action = com.aeswox.arcmusic.playback.MediaScannerService.ACTION_INCREMENTAL_SCAN
-        }
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        // Trigger quick incremental scan for new files (fallback cleanly if app is backgrounded)
+        var startedService = false
+        try {
+            val intent = Intent(context, com.aeswox.arcmusic.playback.MediaScannerService::class.java).apply {
+                action = com.aeswox.arcmusic.playback.MediaScannerService.ACTION_INCREMENTAL_SCAN
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            startedService = true
+        } catch (e: Exception) {
+            Log.w("ImportMediaUseCase", "FGS scan unavailable in background, running direct scan fallback", e)
+            runCatching { repository.scanMediaStore(sinceTimestampSec = 0L) }
         }
 
-        // Wait for scanner to finish
-        mediaScannerManager.scanProgress.first { !it.isRunning }
+        if (startedService) {
+            // Wait for service to enter running state before waiting for it to finish
+            kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                mediaScannerManager.scanProgress.first { it.isRunning }
+            }
+            mediaScannerManager.scanProgress.first { !it.isRunning }
+        }
 
         // Now parse the M3U and create the Playlist using the newly scanned tracks!
         receivedPlaylistFile?.let { m3uFile ->
@@ -143,6 +155,8 @@ class ImportMediaUseCase @Inject constructor(
                 }
             } catch (e: Exception) {
                 Log.e("ImportMediaUseCase", "Failed to parse imported M3U", e)
+            } finally {
+                runCatching { m3uFile.delete() }
             }
             receivedPlaylistFile = null
             receivedPlaylistName = null

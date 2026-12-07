@@ -13,6 +13,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -58,16 +59,18 @@ class MetadataEnrichmentService : Service() {
             var estimatedBitrate = result.bitrate ?: (track.bitrate ?: 0)
 
             if (durationMs == 0L) {
+                var retriever: MediaMetadataRetriever? = null
                 try {
-                    val retriever = MediaMetadataRetriever()
+                    retriever = MediaMetadataRetriever()
                     retriever.setDataSource(track.filePath)
                     val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     if (durStr != null) {
                         durationMs = durStr.toLong()
                     }
-                    retriever.release()
                 } catch (e: Exception) {
                     Log.e("MetadataEnrichment", "Retriever failed for ${track.filePath}", e)
+                } finally {
+                    runCatching { retriever?.release() }
                 }
                 if (durationMs == 0L && (track.filePath.endsWith(".mp4", true) || track.filePath.endsWith(".m4a", true))) {
                     durationMs = extractMp4DurationMs(track.filePath)
@@ -111,90 +114,91 @@ class MetadataEnrichmentService : Service() {
     
     private fun extractMp4DurationMs(filePath: String): Long {
         try {
-            val file = java.io.RandomAccessFile(filePath, "r")
-            var pos = 0L
-            val length = file.length()
             var timescale = 0L
             var maxTfdt = 0L
             var mvhdDuration = 0L
 
-            while (pos < length) {
-                file.seek(pos)
-                if (length - pos < 8) break
-                var size = file.readInt().toLong() and 0xFFFFFFFFL
-                val type = ByteArray(4)
-                file.readFully(type)
-                val typeStr = String(type)
-                
-                var headerLen = 8L
-                if (size == 1L) {
-                    if (length - pos < 16) break
-                    size = file.readLong()
-                    headerLen = 16L
-                } else if (size == 0L) {
-                    size = length - pos
-                }
-                if (size < headerLen) break
+            java.io.RandomAccessFile(filePath, "r").use { file ->
+                var pos = 0L
+                val length = file.length()
 
-                when (typeStr) {
-                    "moov", "trak", "mdia", "moof", "traf" -> {
-                        pos += headerLen
+                while (pos < length) {
+                    file.seek(pos)
+                    if (length - pos < 8) break
+                    var size = file.readInt().toLong() and 0xFFFFFFFFL
+                    val type = ByteArray(4)
+                    file.readFully(type)
+                    val typeStr = String(type)
+
+                    var headerLen = 8L
+                    if (size == 1L) {
+                        if (length - pos < 16) break
+                        size = file.readLong()
+                        headerLen = 16L
+                    } else if (size == 0L) {
+                        size = length - pos
                     }
-                    "mvhd" -> {
-                        val version = file.read()
-                        file.read(ByteArray(3))
-                        if (version == 1) {
-                            file.readLong(); file.readLong()
-                            val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                            val dur = file.readLong()
-                            if (timescale == 0L) timescale = ts
-                            if (dur > 0L) mvhdDuration = dur
-                        } else {
-                            file.readInt(); file.readInt()
-                            val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                            val dur = file.readInt().toLong() and 0xFFFFFFFFL
-                            if (timescale == 0L) timescale = ts
-                            if (dur > 0L) mvhdDuration = dur
+                    if (size < headerLen || pos + size > length) break
+
+                    when (typeStr) {
+                        "moov", "trak", "mdia", "moof", "traf" -> {
+                            pos += headerLen
                         }
-                        pos += size
-                    }
-                    "mdhd" -> {
-                        val version = file.read()
-                        file.read(ByteArray(3))
-                        if (version == 1) {
-                            file.readLong(); file.readLong()
-                            val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                            val dur = file.readLong()
-                            if (mvhdDuration == 0L && dur > 0L) {
-                                mvhdDuration = dur
-                                timescale = ts
+                        "mvhd" -> {
+                            val version = file.read()
+                            file.read(ByteArray(3))
+                            if (version == 1) {
+                                file.readLong(); file.readLong()
+                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
+                                val dur = file.readLong()
+                                if (timescale == 0L) timescale = ts
+                                if (dur > 0L) mvhdDuration = dur
+                            } else {
+                                file.readInt(); file.readInt()
+                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
+                                val dur = file.readInt().toLong() and 0xFFFFFFFFL
+                                if (timescale == 0L) timescale = ts
+                                if (dur > 0L) mvhdDuration = dur
                             }
-                        } else {
-                            file.readInt(); file.readInt()
-                            val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                            val dur = file.readInt().toLong() and 0xFFFFFFFFL
-                            if (mvhdDuration == 0L && dur > 0L) {
-                                mvhdDuration = dur
-                                timescale = ts
+                            pos += size
+                        }
+                        "mdhd" -> {
+                            val version = file.read()
+                            file.read(ByteArray(3))
+                            if (version == 1) {
+                                file.readLong(); file.readLong()
+                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
+                                val dur = file.readLong()
+                                if (mvhdDuration == 0L && dur > 0L) {
+                                    mvhdDuration = dur
+                                    timescale = ts
+                                }
+                            } else {
+                                file.readInt(); file.readInt()
+                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
+                                val dur = file.readInt().toLong() and 0xFFFFFFFFL
+                                if (mvhdDuration == 0L && dur > 0L) {
+                                    mvhdDuration = dur
+                                    timescale = ts
+                                }
                             }
+                            pos += size
                         }
-                        pos += size
-                    }
-                    "tfdt" -> {
-                        val version = file.read()
-                        file.read(ByteArray(3))
-                        val baseDecodeTime = if (version == 1) file.readLong() else file.readInt().toLong() and 0xFFFFFFFFL
-                        if (baseDecodeTime > maxTfdt) {
-                            maxTfdt = baseDecodeTime
+                        "tfdt" -> {
+                            val version = file.read()
+                            file.read(ByteArray(3))
+                            val baseDecodeTime = if (version == 1) file.readLong() else file.readInt().toLong() and 0xFFFFFFFFL
+                            if (baseDecodeTime > maxTfdt) {
+                                maxTfdt = baseDecodeTime
+                            }
+                            pos += size
                         }
-                        pos += size
-                    }
-                    else -> {
-                        pos += size
+                        else -> {
+                            pos += size
+                        }
                     }
                 }
             }
-            file.close()
 
             if (timescale > 0) {
                 if (mvhdDuration > 0) {
@@ -207,6 +211,11 @@ class MetadataEnrichmentService : Service() {
             Log.e("MetadataEnrichment", "Custom parser failed for $filePath", e)
         }
         return 0L
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

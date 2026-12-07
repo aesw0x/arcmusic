@@ -6,10 +6,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheWriter
@@ -30,6 +32,7 @@ class CanvasFetchService : Service() {
     @Inject lateinit var canvasCacheManager: CanvasCacheManager
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile private var fetchJob: Job? = null
     private val NOTIFICATION_ID = 8484
     private val CHANNEL_ID = "canvas_fetch_channel"
 
@@ -37,15 +40,24 @@ class CanvasFetchService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, createNotification("Starting fetch..."))
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            createNotification("Starting fetch..."),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        )
 
-        serviceScope.launch {
+        if (fetchJob?.isActive == true) {
+            return START_NOT_STICKY
+        }
+
+        fetchJob = serviceScope.launch {
             try {
                 processCanvases()
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
-                stopForeground(true)
+                ServiceCompat.stopForeground(this@CanvasFetchService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
@@ -53,17 +65,22 @@ class CanvasFetchService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        fetchJob?.cancel()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     @OptIn(UnstableApi::class)
     private suspend fun processCanvases() {
         val tracks = musicRepository.getAllTracks().first()
-        val total = tracks.size
+        val missing = tracks.filter { it.canvasUrl == null }
+        val total = missing.size
         var current = 0
 
-        for (track in tracks) {
+        for (track in missing) {
             current++
             updateNotification("Fetching $current / $total: ${track.title}")
-            
-            if (track.canvasUrl != null) continue
 
             try {
                 val url = canvasProvider.getCanvasUrl(track.title, track.artist, track.album)

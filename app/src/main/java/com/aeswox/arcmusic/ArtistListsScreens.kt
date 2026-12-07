@@ -1,6 +1,8 @@
 package com.aeswox.arcmusic
 
 import com.aeswox.arcmusic.db.entities.getQualityBadgeResId
+import com.aeswox.arcmusic.ui.animations.LibraryHeroKind
+import com.aeswox.arcmusic.ui.animations.LibraryHeroSelection
 import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -31,8 +33,10 @@ fun ArtistTracksScreen(
     onNavigateBack: () -> Unit = {},
     viewModel: MusicViewModel = hiltViewModel()
 ) {
-    val tracks by viewModel.getTracksByArtist(artistId).collectAsState(initial = emptyList())
-    val artist by viewModel.getArtistById(artistId).collectAsState(initial = null)
+    val tracksFlow = remember(artistId) { viewModel.getTracksByArtist(artistId) }
+    val artistFlow = remember(artistId) { viewModel.getArtistById(artistId) }
+    val tracks by tracksFlow.collectAsState(initial = emptyList())
+    val artist by artistFlow.collectAsState(initial = null)
 
     val isMiniPlayerVisible by viewModel.isMiniPlayerVisible.collectAsState()
     val currentlyPlaying by viewModel.currentlyPlaying.collectAsState()
@@ -105,10 +109,17 @@ fun ArtistAlbumsScreen(
     artistId: String,
     onNavigateBack: () -> Unit = {},
     onNavigateToAlbum: (String) -> Unit = {},
-    viewModel: MusicViewModel = hiltViewModel()
+    viewModel: MusicViewModel = hiltViewModel(),
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
 ) {
-    val albums by viewModel.getAlbumsByArtist(artistId).collectAsState(initial = emptyList())
-    val artist by viewModel.getArtistById(artistId).collectAsState(initial = null)
+    val albumsFlow = remember(artistId) { viewModel.getAlbumsByArtist(artistId) }
+    val artistFlow = remember(artistId) { viewModel.getArtistById(artistId) }
+    val albums by albumsFlow.collectAsState(initial = emptyList())
+    val artist by artistFlow.collectAsState(initial = null)
+    val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val useHeroMorph = immersiveMode && onOpenHeroDetails != null
 
     val isMiniPlayerVisible by viewModel.isMiniPlayerVisible.collectAsState()
     val currentlyPlaying by viewModel.currentlyPlaying.collectAsState()
@@ -155,15 +166,36 @@ fun ArtistAlbumsScreen(
             contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
+            userScrollEnabled = isHeroInteractive,
             modifier = Modifier.physicsBounceOverscroll().fillMaxSize()
         ) {
             items(albums.size) { index ->
                 val album = albums[index]
+                val heroId = "artist_albums:$artistId:album:${album.id}"
+                if (useHeroMorph) PreloadImmersivePalette(album.artworkUri)
                 ArtistAlbumItem(
                     title = album.title,
                     year = "${album.trackCount} tracks",
                     imageUrl = album.artworkUri ?: "",
-                    onClick = { onNavigateToAlbum(album.id) }
+                    onClick = { onNavigateToAlbum(album.id) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Album,
+                                    targetId = album.id,
+                                    previewTitle = album.title,
+                                    previewArtworkUri = album.artworkUri,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds,
+                                )
+                            )
+                        }
+                    } else null,
                 )
             }
             item {

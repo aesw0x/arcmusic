@@ -19,6 +19,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 import android.content.Context
+import android.util.LruCache
 import dagger.hilt.android.qualifiers.ApplicationContext
 
 @Singleton
@@ -28,12 +29,12 @@ class LyricsRepositoryImpl @Inject constructor(
     private val lyricsPlusService: LyricsPlusService
 ) : LyricsRepository {
 
-    private val lyricsCache = mutableMapOf<String, Lyrics>()
+    private val lyricsCache = LruCache<String, Lyrics>(100)
 
     override suspend fun getLyrics(track: Track): Lyrics? = withContext(Dispatchers.IO) {
         val cacheKey = track.id
         
-        lyricsCache[cacheKey]?.let {
+        lyricsCache.get(cacheKey)?.let {
             return@withContext it
         }
 
@@ -49,7 +50,7 @@ class LyricsRepositoryImpl @Inject constructor(
                 val lyrics = fetcher()
                 if (lyrics != null && (lyrics.plain != null || lyrics.synced != null)) {
                     Log.d("Lyrics", "Found lyrics from source ${index + 1} for ${track.title}")
-                    lyricsCache[cacheKey] = lyrics
+                    lyricsCache.put(cacheKey, lyrics)
                     return@withContext lyrics
                 }
             } catch (e: Exception) {
@@ -141,6 +142,7 @@ class LyricsRepositoryImpl @Inject constructor(
             }
             val internalLyricFile = File(internalDir, "${track.id}.lrc")
             internalLyricFile.writeText(lyricsText)
+            lyricsCache.remove(track.id)
         } catch (e: Exception) {
             Log.e("Lyrics", "Failed to save lyrics locally", e)
         }
@@ -213,13 +215,13 @@ class LyricsRepositoryImpl @Inject constructor(
             val lineTime = line.time.toInt()
 
             val words: List<SyncedWord>? = if (isWordLevel && !line.syllabus.isNullOrEmpty()) {
-                line.syllabus.mapNotNull { syl ->
-                    val rawText = syl.text ?: return@mapNotNull null
+                line.syllabus.mapIndexedNotNull { sylIndex, syl ->
+                    val rawText = syl.text ?: return@mapIndexedNotNull null
                     val syllableText = rawText.trim()
-                    if (syllableText.isEmpty()) return@mapNotNull null
+                    if (syllableText.isEmpty()) return@mapIndexedNotNull null
                     // A trailing space in the raw syllable text signals a word boundary
-                    val startsNewWord = line.syllabus.indexOf(syl) == 0 ||
-                        (line.syllabus.getOrNull(line.syllabus.indexOf(syl) - 1)?.text?.endsWith(" ") == true)
+                    val startsNewWord = sylIndex == 0 ||
+                        (line.syllabus.getOrNull(sylIndex - 1)?.text?.endsWith(" ") == true)
                     SyncedWord(
                         time = syl.time.toInt(),
                         word = syllableText,

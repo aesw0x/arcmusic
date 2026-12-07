@@ -28,6 +28,7 @@ fun CustomVerticalSlider(
     var height by remember { mutableStateOf(0f) }
     
     val rangeSize = (valueRange.last - valueRange.first).toFloat()
+    val currentOnValueChange by androidx.compose.runtime.rememberUpdatedState(onValueChange)
     
     val trackWidth = 14.dp
     val thumbRadius = 14.dp
@@ -43,18 +44,19 @@ fun CustomVerticalSlider(
             .width(thumbRadius * 2)
             .fillMaxHeight()
             .onSizeChanged { height = it.height.toFloat() }
-            .pointerInput(enabled) {
+            .pointerInput(enabled, valueRange) {
                 if (!enabled) return@pointerInput
                 detectVerticalDragGestures { change, _ ->
+                    if (height <= 0f || rangeSize <= 0f) return@detectVerticalDragGestures
                     val y = change.position.y.coerceIn(0f, height)
                     val newNormalized = 1f - (y / height)
                     val newValue = (newNormalized * rangeSize + valueRange.first).roundToInt()
                     val clampedValue = newValue.coerceIn(valueRange)
-                    onValueChange(clampedValue)
+                    currentOnValueChange(clampedValue)
                 }
             }
     ) {
-        if (height == 0f) return@Canvas
+        if (height <= 0f || rangeSize <= 0f) return@Canvas
 
         val trackWidthPx = trackWidth.toPx()
         val thumbRadiusPx = thumbRadius.toPx()

@@ -10,6 +10,10 @@ import androidx.media3.datasource.cache.SimpleCache
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
@@ -25,11 +29,13 @@ class CanvasCacheManager @Inject constructor(
 ) {
     private var simpleCache: SimpleCache? = null
     private var cacheDataSourceFactory: CacheDataSource.Factory? = null
-    private var currentLimitBytes: Long = 0L
+    private val _cacheDataSourceFactoryFlow = MutableStateFlow<CacheDataSource.Factory?>(null)
+    val cacheDataSourceFactoryFlow: StateFlow<CacheDataSource.Factory?> = _cacheDataSourceFactoryFlow.asStateFlow()
+    private var currentLimitBytes: Long = 250L * 1024L * 1024L
 
     init {
-        CoroutineScope(Dispatchers.IO).launch {
-            val initialLimitMb = settingsRepository.canvasCacheLimitMb.first()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val initialLimitMb = settingsRepository.canvasCacheLimitMb.first().coerceAtLeast(50)
             currentLimitBytes = initialLimitMb * 1024L * 1024L
             initializeCache()
         }
@@ -39,7 +45,7 @@ class CanvasCacheManager @Inject constructor(
     private fun initializeCache() {
         if (simpleCache != null) return
         val cacheDir = File(context.cacheDir, "canvas_cache")
-        val evictor = LeastRecentlyUsedCacheEvictor(currentLimitBytes)
+        val evictor = LeastRecentlyUsedCacheEvictor(currentLimitBytes.coerceAtLeast(50L * 1024L * 1024L))
         val databaseProvider = StandaloneDatabaseProvider(context)
         
         simpleCache = SimpleCache(cacheDir, evictor, databaseProvider)
@@ -47,10 +53,12 @@ class CanvasCacheManager @Inject constructor(
         val upstreamFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             
-        cacheDataSourceFactory = CacheDataSource.Factory()
+        val factory = CacheDataSource.Factory()
             .setCache(simpleCache!!)
             .setUpstreamDataSourceFactory(upstreamFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        cacheDataSourceFactory = factory
+        _cacheDataSourceFactoryFlow.value = factory
     }
 
     @Synchronized

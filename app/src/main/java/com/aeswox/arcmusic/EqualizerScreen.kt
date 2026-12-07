@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -403,6 +404,7 @@ private fun PresetsSection(
 
                 Box(
                     modifier = Modifier
+                        .graphicsLayer { alpha = if (isEnabled) 1f else 0.45f }
                         .clip(RoundedCornerShape(24.dp))
                         .background(bgColor)
                         .border(
@@ -411,9 +413,9 @@ private fun PresetsSection(
                                     else MaterialTheme.colorScheme.outlineVariant,
                             shape = RoundedCornerShape(24.dp)
                         )
-                        .jellyClick { 
+                        .jellyClick(enabled = isEnabled) {
                             AppHaptics.click()
-                            onPresetSelected(preset) 
+                            onPresetSelected(preset)
                         }
                         .padding(horizontal = 18.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center

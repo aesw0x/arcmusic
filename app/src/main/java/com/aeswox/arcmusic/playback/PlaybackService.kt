@@ -12,8 +12,6 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -90,17 +88,8 @@ class PlaybackService : MediaSessionService() {
             )
             .build()
             
-        val renderersFactory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: android.content.Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(enableFloatOutput)
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .build()
-                .also(usbDacOutputManager::attachSink)
-        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
         player = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
@@ -108,9 +97,18 @@ class PlaybackService : MediaSessionService() {
             .setTrackSelector(trackSelector)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .setLoadControl(loadControl)
             .setDeviceVolumeControlEnabled(true)
             .build()
+
+        player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                isCurrentlyPlaying = isPlaying
+            }
+        })
+
+        usbDacOutputManager.attachPlayer(player)
 
         val ffmpegAudioRendererIndex = (0 until player.rendererCount).firstOrNull { index ->
             player.getRenderer(index).name == "FfmpegAudioRenderer"
@@ -273,7 +271,12 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch {
             settingsRepository.usbDacEnabled.collectLatest { enabled ->
                 usbDacOutputManager.setEnabled(enabled)
-                equalizerManager.setOutputDisabledByUsb(enabled)
+            }
+        }
+
+        serviceScope.launch {
+            usbDacOutputManager.state.collectLatest { usbState ->
+                equalizerManager.setOutputDisabledByUsb(usbState == UsbDacOutputManager.State.CONNECTED)
             }
         }
 
@@ -301,8 +304,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        usbDacOutputManager.detachSink()
+        isCurrentlyPlaying = false
+        usbDacOutputManager.unregister()
         serviceScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        equalizerManager.release()
         mediaSession?.run {
             player.release()
             release()

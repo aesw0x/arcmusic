@@ -452,8 +452,11 @@ fun SleepTimerContent(
                 ) { active ->
                     if (active) {
                         var expanded by remember { mutableStateOf(false) }
-                        val remainingMins = (timeLeft / 60000).toInt()
-                        val remainingSecs = ((timeLeft % 60000) / 1000).toInt()
+                        val safeTimeLeft = timeLeft.coerceAtLeast(0L)
+                        val isEndOfTrackMode = finishCurrentSong && safeTimeLeft == 0L
+                        val remainingMins = (safeTimeLeft / 60000).toInt()
+                        val remainingSecs = ((safeTimeLeft % 60000) / 1000).toInt()
+                        val extendBaseMins = if (safeTimeLeft > 0L) ((safeTimeLeft + 59_999L) / 60_000L).toInt() else 0
                         
                         val pillWidthFraction by androidx.compose.animation.core.animateFloatAsState(
                             targetValue = if (expanded) 1f else 0.85f, 
@@ -488,7 +491,11 @@ fun SleepTimerContent(
                                     )
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Text(
-                                        text = "${String.format("%02d:%02d", remainingMins, remainingSecs)} remaining",
+                                        text = if (isEndOfTrackMode) {
+                                            "Pausing at end of track"
+                                        } else {
+                                            "${String.format("%02d:%02d", remainingMins, remainingSecs)} remaining"
+                                        },
                                         style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
@@ -528,7 +535,7 @@ fun SleepTimerContent(
                                     JellyButton(
                                         onClick = { 
                                             AppHaptics.click()
-                                            onStart(remainingMins + 5, finishCurrentSong) 
+                                            onStart(extendBaseMins + 5, finishCurrentSong) 
                                         },
                                         modifier = Modifier
                                             .weight(1f)
@@ -544,7 +551,7 @@ fun SleepTimerContent(
                                     JellyButton(
                                         onClick = { 
                                             AppHaptics.click()
-                                            onStart(remainingMins + 15, finishCurrentSong) 
+                                            onStart(extendBaseMins + 15, finishCurrentSong) 
                                         },
                                         modifier = Modifier
                                             .weight(1f)

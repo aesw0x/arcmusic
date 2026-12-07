@@ -277,19 +277,19 @@ modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
         }
 
         ArcModalBottomSheet(
-            currentSheet = if (selectedDiscoveryCard != null) "DISCOVERY" else null,
+            currentSheet = selectedDiscoveryCard,
             onDismissRequest = { selectedDiscoveryCard = null }
-        ) { _ ->
-                DiscoveryBottomSheetContent(
-                    card = selectedDiscoveryCard!!,
-                    onDismiss = { 
-                        viewModel.dismissGrowthCard(selectedDiscoveryCard!!)
-                        selectedDiscoveryCard = null
-                    },
-                    onDownloadClick = { performSpotiFlacDownload(context, scope, viewModel, selectedDiscoveryCard!!.suggestedArtistName, SpotiFlacDownloadType.ARTIST) },
-                    onDownloadLongClick = { performSpotiFlacManualSearch(context, selectedDiscoveryCard!!.suggestedArtistName) },
-                    onClose = { selectedDiscoveryCard = null }
-                )
+        ) { card ->
+            DiscoveryBottomSheetContent(
+                card = card,
+                onDismiss = {
+                    viewModel.dismissGrowthCard(card)
+                    selectedDiscoveryCard = null
+                },
+                onDownloadClick = { performSpotiFlacDownload(context, scope, viewModel, card.suggestedArtistName, SpotiFlacDownloadType.ARTIST) },
+                onDownloadLongClick = { performSpotiFlacManualSearch(context, card.suggestedArtistName) },
+                onClose = { selectedDiscoveryCard = null }
+            )
         }
     }
 }

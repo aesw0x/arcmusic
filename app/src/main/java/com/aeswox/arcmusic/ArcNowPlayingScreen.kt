@@ -3,7 +3,12 @@ package com.aeswox.arcmusic
 
 import androidx.compose.animation.*
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 import androidx.compose.animation.core.*
 import androidx.compose.animation.core.CubicBezierEasing
@@ -310,6 +315,9 @@ fun ArcNowPlayingScreen(
 
     
 
+    val isNowPlayingActive by com.aeswox.arcmusic.ui.components.LocalIsNowPlayingActive.current
+    val screenScope = rememberCoroutineScope()
+
     val rawSongToPlay = currentlyPlayingEntity ?: randomPicks.firstOrNull()
 
     val songToPlay = libraryTracks.find { it.id == rawSongToPlay?.id } ?: rawSongToPlay
@@ -378,22 +386,15 @@ fun ArcNowPlayingScreen(
 
     var sleepTimerTimeLeft by remember { mutableLongStateOf(0L) }
 
-
-
-    LaunchedEffect(isTimerActive, sleepTimerTriggerTime) {
-
-        if (isTimerActive && sleepTimerTriggerTime != -1L) {
-
+    LaunchedEffect(isTimerActive, sleepTimerTriggerTime, isNowPlayingActive) {
+        if (!isTimerActive || sleepTimerTriggerTime == -1L) {
+            sleepTimerTimeLeft = 0L
+        } else if (isNowPlayingActive) {
             while (isActive) {
-
-                sleepTimerTimeLeft = sleepTimerTriggerTime - System.currentTimeMillis()
-
+                sleepTimerTimeLeft = (sleepTimerTriggerTime - System.currentTimeMillis()).coerceAtLeast(0L)
                 delay(1000)
-
             }
-
         }
-
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -473,15 +474,17 @@ fun ArcNowPlayingScreen(
     var previousImageUrl by remember { mutableStateOf("") }
     var activeImageUrl by remember { mutableStateOf(imageUrl) }
 
-    if (activeImageUrl != imageUrl) {
-        previousImageUrl = activeImageUrl
-        activeImageUrl = imageUrl
+    LaunchedEffect(imageUrl) {
+        if (activeImageUrl != imageUrl) {
+            previousImageUrl = activeImageUrl
+            activeImageUrl = imageUrl
+        }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Transparent)
+            .background(if (isDarkTheme) darkThemeBgColor else lightThemeBgColor)
     ) {
 
         
@@ -495,14 +498,18 @@ fun ArcNowPlayingScreen(
         // The background that Haze will read from
 
         Box(modifier = Modifier.fillMaxSize()) {
+            val prevBgRequest = remember(previousImageUrl, context) {
+                ImageRequest.Builder(context)
+                    .data(previousImageUrl)
+                    .size(128, 128)
+                    .allowHardware(false)
+                    .build()
+            }
 
             // Render previous blurred background underneath
             if (previousImageUrl.isNotEmpty() && previousImageUrl != activeImageUrl) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(previousImageUrl)
-                        .allowHardware(false)
-                        .build(),
+                    model = prevBgRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize().blur(80.dp)
@@ -517,10 +524,13 @@ fun ArcNowPlayingScreen(
                 label = "bgAlpha"
             )
 
-            val bgImageRequest = ImageRequest.Builder(LocalContext.current)
-                .data(activeImageUrl)
-                .allowHardware(false)
-                .build()
+            val bgImageRequest = remember(activeImageUrl, context) {
+                ImageRequest.Builder(context)
+                    .data(activeImageUrl)
+                    .size(128, 128)
+                    .allowHardware(false)
+                    .build()
+            }
 
             AsyncImage(
                 model = bgImageRequest,
@@ -531,40 +541,41 @@ fun ArcNowPlayingScreen(
                         bgLoaded = true
                         val drawable = state.result.drawable
                         val bitmap = (drawable as? BitmapDrawable)?.bitmap
-                        if (bitmap != null) {
-                            // Sample the bottom 20% strip of the artwork to get the color
-                            // that actually sits at the artwork/controls boundary.
-                            val stripTop = (bitmap.height * 0.80f).toInt().coerceAtLeast(0)
-                            val bottomStrip = android.graphics.Bitmap.createBitmap(
-                                bitmap, 0, stripTop, bitmap.width, bitmap.height - stripTop
-                            )
-
-                            // Average the pixels in the strip for a smooth representative colour
-                            var rSum = 0L; var gSum = 0L; var bSum = 0L
-                            val pixels = IntArray(bottomStrip.width * bottomStrip.height)
-                            bottomStrip.getPixels(pixels, 0, bottomStrip.width, 0, 0, bottomStrip.width, bottomStrip.height)
-                            pixels.forEach { px ->
-                                rSum += android.graphics.Color.red(px)
-                                gSum += android.graphics.Color.green(px)
-                                bSum += android.graphics.Color.blue(px)
-                            }
-                            val count = pixels.size.toLong().coerceAtLeast(1L)
-                            val avgColor = Color(
-                                red   = (rSum / count).toInt().coerceIn(0, 255),
-                                green = (gSum / count).toInt().coerceIn(0, 255),
-                                blue  = (bSum / count).toInt().coerceIn(0, 255)
-                            )
-                            bottomStrip.recycle()
-
-                            // If the bottom strip is very bright (near-white artwork edge),
-                            // force a neutral grey so white controls stay legible — same
-                            // approach Apple Music uses for bright artworks.
-                            if (avgColor.luminance() > 0.65f) {
-                                isWhiteArtwork = true
-                                targetAccentColor = Color(0xFF666666)
-                            } else {
-                                isWhiteArtwork = false
-                                targetAccentColor = avgColor
+                        if (bitmap != null && !bitmap.isRecycled && bitmap.width > 0 && bitmap.height > 0) {
+                            val w = bitmap.width
+                            val h = bitmap.height
+                            val stripTop = (h * 0.80f).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+                            val stripHeight = (h - stripTop).coerceAtLeast(1)
+                            val expectedUrl = activeImageUrl
+                            screenScope.launch(Dispatchers.Default) {
+                                val avgColor = runCatching {
+                                    if (bitmap.isRecycled) return@runCatching null
+                                    val pixels = IntArray(w * stripHeight)
+                                    bitmap.getPixels(pixels, 0, w, 0, stripTop, w, stripHeight)
+                                    var rSum = 0L; var gSum = 0L; var bSum = 0L
+                                    for (px in pixels) {
+                                        rSum += android.graphics.Color.red(px)
+                                        gSum += android.graphics.Color.green(px)
+                                        bSum += android.graphics.Color.blue(px)
+                                    }
+                                    val count = pixels.size.toLong().coerceAtLeast(1L)
+                                    Color(
+                                        red   = (rSum / count).toInt().coerceIn(0, 255),
+                                        green = (gSum / count).toInt().coerceIn(0, 255),
+                                        blue  = (bSum / count).toInt().coerceIn(0, 255)
+                                    )
+                                }.getOrNull() ?: return@launch
+                                withContext(Dispatchers.Main) {
+                                    if (activeImageUrl == expectedUrl) {
+                                        if (avgColor.luminance() > 0.65f) {
+                                            isWhiteArtwork = true
+                                            targetAccentColor = Color(0xFF666666)
+                                        } else {
+                                            isWhiteArtwork = false
+                                            targetAccentColor = avgColor
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -611,12 +622,15 @@ fun ArcNowPlayingScreen(
                         )
                     }
             ) {
+                val prevSharpRequest = remember(previousImageUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(previousImageUrl)
+                        .build()
+                }
                 // Previous Sharp Image
                 if (previousImageUrl.isNotEmpty() && previousImageUrl != activeImageUrl) {
                     AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(previousImageUrl)
-                            .build(),
+                        model = prevSharpRequest,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -631,9 +645,19 @@ fun ArcNowPlayingScreen(
                     label = "sharpAlpha"
                 )
 
-                val sharpImageRequest = ImageRequest.Builder(LocalContext.current)
-                    .data(activeImageUrl)
-                    .build()
+                LaunchedEffect(previousImageUrl, activeImageUrl) {
+                    if (previousImageUrl.isNotEmpty()) {
+                        snapshotFlow { bgLoaded && sharpLoaded && bgAlpha >= 0.99f && sharpAlpha >= 0.99f }
+                            .first { it }
+                        previousImageUrl = ""
+                    }
+                }
+
+                val sharpImageRequest = remember(activeImageUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(activeImageUrl)
+                        .build()
+                }
 
                 AsyncImage(
                     model = sharpImageRequest,
@@ -645,13 +669,14 @@ fun ArcNowPlayingScreen(
                     }
                 )
 
-                // Canvas artwork player â€” crossfades in over the static art
+                // Canvas artwork player — crossfades in over the static art (stays active dimmed on Lyrics too)
                 val activeCanvasUrl = canvasUrl
-                if (canvasEnabled && activeCanvasUrl != null) {
+                val canvasCacheFactory by viewModel.canvasCacheManager.cacheDataSourceFactoryFlow.collectAsStateWithLifecycle()
+                if (canvasEnabled && activeCanvasUrl != null && canvasCacheFactory != null) {
                     com.aeswox.arcmusic.ui.components.CanvasArtworkPlayer(
                         url = activeCanvasUrl,
-                        isPlaying = isPlaying,
-                        cacheDataSourceFactory = viewModel.canvasCacheManager.getCacheDataSourceFactory(),
+                        isPlaying = isPlaying && isNowPlayingActive,
+                        cacheDataSourceFactory = canvasCacheFactory,
                         onCanvasColorExtracted = { canvasColor ->
                             if (canvasColor.luminance() > 0.65f) {
                                 isWhiteArtwork = true
@@ -979,7 +1004,8 @@ fun ArcNowPlayingScreen(
                                         textColor = textColor,
                                         textAlpha = textAlpha,
                                         songToPlay = songToPlay,
-                                        isPlayingProvider = { viewModel.isPlaying.value }
+                                        isPlayingProvider = { viewModel.isPlaying.value },
+                                        isVisible = p > 0.01f && isNowPlayingActive
                                     )
 
                                     Spacer(modifier = Modifier.height(16.dp))
@@ -1822,22 +1848,28 @@ fun ScrubberAndTimer(
     textColor: Color,
     textAlpha: Float,
     songToPlay: Track?,
-    isPlayingProvider: (() -> Boolean)? = null
+    isPlayingProvider: (() -> Boolean)? = null,
+    isVisible: Boolean = true
 ) {
-    val currentPosition by viewModel.currentPosition.collectAsState()
-    val duration by viewModel.duration.collectAsState()
-    val isPlayingState by viewModel.isPlaying.collectAsState()
+    val currentPosition by if (isVisible) {
+        viewModel.currentPosition.collectAsStateWithLifecycle()
+    } else {
+        remember { mutableLongStateOf(viewModel.currentPosition.value) }
+    }
+    val duration by viewModel.duration.collectAsStateWithLifecycle()
+    val isPlayingState by viewModel.isPlaying.collectAsStateWithLifecycle()
     val isPlaying = isPlayingProvider?.invoke() ?: isPlayingState
+    val isForeground = rememberArcIsForeground()
 
-    val seekbarBaselineHeight by viewModel.seekbarBaselineHeight.collectAsState()
-    val seekbarWaveMaxAmp by viewModel.seekbarWaveMaxAmp.collectAsState()
-    val seekbarCycleLength by viewModel.seekbarCycleLength.collectAsState()
-    val seekbarShadowOffset by viewModel.seekbarShadowOffset.collectAsState()
-    val seekbarShadowOpacity by viewModel.seekbarShadowOpacity.collectAsState()
-    val seekbarPrimaryOpacity by viewModel.seekbarPrimaryOpacity.collectAsState()
-    val seekbarThumbRadius by viewModel.seekbarThumbRadius.collectAsState()
-    val seekbarUnplayedStroke by viewModel.seekbarUnplayedStroke.collectAsState()
-    val seekbarBloomDuration by viewModel.seekbarBloomDuration.collectAsState()
+    val seekbarBaselineHeight by viewModel.seekbarBaselineHeight.collectAsStateWithLifecycle()
+    val seekbarWaveMaxAmp by viewModel.seekbarWaveMaxAmp.collectAsStateWithLifecycle()
+    val seekbarCycleLength by viewModel.seekbarCycleLength.collectAsStateWithLifecycle()
+    val seekbarShadowOffset by viewModel.seekbarShadowOffset.collectAsStateWithLifecycle()
+    val seekbarShadowOpacity by viewModel.seekbarShadowOpacity.collectAsStateWithLifecycle()
+    val seekbarPrimaryOpacity by viewModel.seekbarPrimaryOpacity.collectAsStateWithLifecycle()
+    val seekbarThumbRadius by viewModel.seekbarThumbRadius.collectAsStateWithLifecycle()
+    val seekbarUnplayedStroke by viewModel.seekbarUnplayedStroke.collectAsStateWithLifecycle()
+    val seekbarBloomDuration by viewModel.seekbarBloomDuration.collectAsStateWithLifecycle()
 
     var isSeeking by remember { mutableStateOf(false) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
@@ -1848,25 +1880,31 @@ fun ScrubberAndTimer(
         if (duration > 0) currentPosition.toFloat() / duration.toFloat() else 0f
     }
 
-    // Animate wave phase â€” continuously advances when playing
-    val infiniteTransition = rememberInfiniteTransition(label = "wavePhase")
-    val wavePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * Math.PI.toFloat()),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "wavePhase"
-    )
-
     // Animate amplitude between 0 (paused) and 1 (playing)
-    val targetAmplitude = if (isPlaying && !isSeeking) 1f else 0f
+    val targetAmplitude = if (isPlaying && !isSeeking && isVisible) 1f else 0f
     val waveAmplitude by animateFloatAsState(
         targetValue = targetAmplitude,
-        animationSpec = tween(durationMillis = seekbarBloomDuration.toInt(), easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = seekbarBloomDuration.toInt().coerceAtLeast(1), easing = FastOutSlowInEasing),
         label = "waveAmplitude"
     )
+
+    val wavePhaseState = remember { mutableFloatStateOf(0f) }
+    val shouldAnimateWave = isVisible && isForeground && isPlaying && !isSeeking && waveAmplitude > 0.001f
+    val twoPi = (2.0 * Math.PI).toFloat()
+    LaunchedEffect(shouldAnimateWave) {
+        if (!shouldAnimateWave) return@LaunchedEffect
+        var lastFrameNanos = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { frameNanos ->
+                val dtMs = ((frameNanos - lastFrameNanos).coerceIn(0L, 100_000_000L)) / 1_000_000f
+                lastFrameNanos = frameNanos
+                wavePhaseState.floatValue = (wavePhaseState.floatValue + (dtMs / 1800f) * twoPi) % twoPi
+            }
+        }
+    }
+
+    val path1 = remember { Path() }
+    val path2 = remember { Path() }
 
     // Wave seekbar canvas
     Canvas(
@@ -1922,6 +1960,7 @@ fun ScrubberAndTimer(
                 }
             }
     ) {
+        if (!isVisible) return@Canvas
         val w = size.width
         val h = size.height
         val thumbRadiusPx = seekbarThumbRadius.dp.toPx()
@@ -1931,28 +1970,18 @@ fun ScrubberAndTimer(
         val thumbCx = trackStart + trackWidth * progress
         val playedWidth = thumbCx - trackStart
 
-        // --- Geometry ---
-        // The track sits vertically centered. We define:
-        //   baselineHeight: the thick solid bar always visible for the played region
-        //   waveMaxAmp:     extra height the wave crests add above the baseline top
-        // The bottom edge is always flat; the top edge undulates.
         val baselineHeightPx = seekbarBaselineHeight.dp.toPx()
         val defaultWaveMaxAmpPx = seekbarWaveMaxAmp.dp.toPx()
         val totalMaxHeight = baselineHeightPx + defaultWaveMaxAmpPx
 
-        // Center everything vertically in the canvas
-        val bottomY = (h + totalMaxHeight) / 2f  // flat bottom edge of the track
-        val baselineTopY = bottomY - baselineHeightPx  // top of the solid baseline (= trough of wave)
+        val bottomY = (h + totalMaxHeight) / 2f
+        val baselineTopY = bottomY - baselineHeightPx
 
-        // Scale the max amplitude: flat until 5%, gradually ramping up to 22%
         val ampScale = ((progress - 0.05f) / 0.17f).coerceIn(0f, 1f)
         val waveMaxAmpPx = defaultWaveMaxAmpPx * ampScale
 
-        // Frequency: physical cycle length
-        val cycleLengthPx = seekbarCycleLength.dp.toPx()
-        val frequency = 2f * Math.PI.toFloat() / cycleLengthPx
-
-        // Unplayed track: thin flat line, right of thumb
+        val cycleLengthPx = seekbarCycleLength.dp.toPx().coerceAtLeast(1f)
+        val frequency = twoPi / cycleLengthPx
         val unplayedCenterY = bottomY - baselineHeightPx / 2f
         drawLine(
             color = textColor.copy(alpha = 0.25f),
@@ -1964,52 +1993,55 @@ fun ScrubberAndTimer(
 
         // --- Draw played region ---
         if (playedWidth > 0f) {
-            val clampedWidth = playedWidth
-            val steps = clampedWidth.toInt().coerceAtLeast(2)
+            val effectiveAmp = waveMaxAmpPx * waveAmplitude
+            if (effectiveAmp <= 0.25f) {
+                drawLine(
+                    color = textColor.copy(alpha = seekbarPrimaryOpacity),
+                    start = Offset(trackStart, unplayedCenterY),
+                    end = Offset(trackStart + playedWidth, unplayedCenterY),
+                    strokeWidth = baselineHeightPx,
+                    cap = StrokeCap.Round
+                )
+            } else {
+                val clampedWidth = playedWidth
+                val stepPx = 3.dp.toPx().coerceAtLeast(1f)
+                val steps = (clampedWidth / stepPx).toInt().coerceIn(8, 240)
+                val currentPhase = wavePhaseState.floatValue
 
-            // Top-edge Y for a given x along the played region.
-            // Amplitude is tapered: sin(Ï€Â·t) envelope so the wave fades in from
-            // the left and tapers back to flat approaching the thumb.
-            // The wave only goes UPWARD from baselineTopY (never below it).
-            fun waveTopY(x: Float, phaseOffset: Float): Float {
-                val t = (x / clampedWidth).coerceIn(0f, 1f)
-                val taper = sin(Math.PI.toFloat() * t).coerceAtLeast(0f)
-                val amp = waveMaxAmpPx * waveAmplitude * taper
-                // sin oscillates -1..1 but we only want upward motion from baseline
-                // Map it so 0=baselineTopY and peak goes up by amp
-                val sinVal = (1f - sin(frequency * x + wavePhase + phaseOffset)) / 2f  // 0..1 range
-                return baselineTopY - amp * sinVal
+                fun waveTopY(x: Float, phaseOffset: Float): Float {
+                    val t = (x / clampedWidth).coerceIn(0f, 1f)
+                    val taper = sin(Math.PI.toFloat() * t).coerceAtLeast(0f)
+                    val amp = effectiveAmp * taper
+                    val sinVal = (1f - sin(frequency * x + currentPhase + phaseOffset)) * 0.5f
+                    return baselineTopY - amp * sinVal
+                }
+
+                path2.reset()
+                path2.moveTo(trackStart, bottomY)
+                for (i in 0..steps) {
+                    val x = trackStart + (i.toFloat() / steps) * clampedWidth
+                    path2.lineTo(x, waveTopY(x - trackStart, seekbarShadowOffset))
+                }
+                path2.lineTo(trackStart + clampedWidth, bottomY)
+                path2.close()
+                drawPath(path = path2, color = textColor.copy(alpha = seekbarShadowOpacity))
+
+                drawCircle(color = textColor.copy(alpha = seekbarShadowOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart, unplayedCenterY))
+                drawCircle(color = textColor.copy(alpha = seekbarShadowOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart + clampedWidth, unplayedCenterY))
+
+                path1.reset()
+                path1.moveTo(trackStart, bottomY)
+                for (i in 0..steps) {
+                    val x = trackStart + (i.toFloat() / steps) * clampedWidth
+                    path1.lineTo(x, waveTopY(x - trackStart, 0f))
+                }
+                path1.lineTo(trackStart + clampedWidth, bottomY)
+                path1.close()
+                drawPath(path = path1, color = textColor.copy(alpha = seekbarPrimaryOpacity))
+
+                drawCircle(color = textColor.copy(alpha = seekbarPrimaryOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart, unplayedCenterY))
+                drawCircle(color = textColor.copy(alpha = seekbarPrimaryOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart + clampedWidth, unplayedCenterY))
             }
-
-            // --- Layer 2 (shadow) â€” phase-shifted, dimmer ---
-            val path2 = Path()
-            path2.moveTo(trackStart, bottomY)
-            for (i in 0..steps) {
-                val x = trackStart + (i.toFloat() / steps) * clampedWidth
-                path2.lineTo(x, waveTopY(x - trackStart, seekbarShadowOffset))
-            }
-            path2.lineTo(trackStart + clampedWidth, bottomY)
-            path2.close()
-            drawPath(path = path2, color = textColor.copy(alpha = seekbarShadowOpacity))
-
-            // Round the ends of the shadow wave
-            drawCircle(color = textColor.copy(alpha = seekbarShadowOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart, bottomY - baselineHeightPx / 2f))
-            drawCircle(color = textColor.copy(alpha = seekbarShadowOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart + clampedWidth, bottomY - baselineHeightPx / 2f))
-
-            // --- Layer 1 (foreground primary wave) ---
-            val path1 = Path()
-            path1.moveTo(trackStart, bottomY)
-            for (i in 0..steps) {
-                val x = trackStart + (i.toFloat() / steps) * clampedWidth
-                path1.lineTo(x, waveTopY(x - trackStart, 0f))
-            }
-            path1.lineTo(trackStart + clampedWidth, bottomY)
-            path1.close()
-            drawPath(path = path1, color = textColor.copy(alpha = seekbarPrimaryOpacity))
-            
-            // Round the ends of the primary wave
-            drawCircle(color = textColor.copy(alpha = seekbarPrimaryOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart, bottomY - baselineHeightPx / 2f))
-            drawCircle(color = textColor.copy(alpha = seekbarPrimaryOpacity), radius = baselineHeightPx / 2f, center = Offset(trackStart + clampedWidth, bottomY - baselineHeightPx / 2f))
         }
 
         // --- Thumb circle ---
@@ -2104,8 +2136,9 @@ fun ArcLyricsContent(
         syncedLines ?: plainLines?.map { SyncedLine(0, it) } ?: emptyList()
     }
 
-    val currentPosition = viewModel.currentPlaybackPosition.collectAsState().value
-    val isPlaying by viewModel.isPlaying.collectAsState()
+    val isNowPlayingActive by com.aeswox.arcmusic.ui.components.LocalIsNowPlayingActive.current
+    val positionState = viewModel.currentPlaybackPosition.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
     val fadeHeightPx = with(androidx.compose.ui.platform.LocalDensity.current) { 140.dp.toPx() }
     val controlsFadeTop = controlsHeightPx.toFloat() + fadeHeightPx
     val controlsFadeBottom = controlsHeightPx.toFloat()
@@ -2129,7 +2162,7 @@ fun ArcLyricsContent(
     ) {
         ArcLyricsPanel(
             lines = linesToRender,
-            positionMs = (currentPosition - syncOffsetMs).coerceAtLeast(0L),
+            positionProvider = { (positionState.value - syncOffsetMs).coerceAtLeast(0L) },
             isPlaying = isPlaying,
             textColor = textColor,
             onSeekToLine = { posMs -> 
@@ -2139,6 +2172,8 @@ fun ArcLyricsContent(
             controlsOpen = lyricsControlsVisible,
             onRevealControls = onRevealControls,
             onHideControls = onHideControls,
+            active = isNowPlayingActive && lyricsFraction > 0.01f,
+            applyFadingEdges = false,
             topPadding = 180.dp,
             modifier = Modifier
                 .fillMaxSize()

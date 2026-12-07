@@ -13,6 +13,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.isEmpty
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -42,11 +45,16 @@ fun CanvasArtworkPlayer(
     onCanvasColorExtracted: ((Color) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    var isVideoReady by remember(url) { mutableStateOf(false) }
-    var firstFrameRendered by remember(url) { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isVideoReady by remember { mutableStateOf(false) }
+    var firstFrameRendered by remember { mutableStateOf(false) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var isForeground by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    val latestOnCanvasColorExtracted by rememberUpdatedState(onCanvasColorExtracted)
 
-    LaunchedEffect(firstFrameRendered) {
+    LaunchedEffect(url, firstFrameRendered) {
         if (firstFrameRendered) {
             kotlinx.coroutines.delay(100)
             isVideoReady = true
@@ -54,37 +62,44 @@ fun CanvasArtworkPlayer(
             // Wait a bit more for a representative frame beyond the fade-in
             kotlinx.coroutines.delay(300)
             textureViewRef?.let { tv ->
+                var bitmap: android.graphics.Bitmap? = null
                 try {
-                    val bitmap = tv.getBitmap(100, 100)
+                    bitmap = tv.getBitmap(100, 100)
                     if (bitmap != null) {
+                        val sampledBitmap = bitmap
                         withContext(Dispatchers.Default) {
-                            var rSum = 0L; var gSum = 0L; var bSum = 0L
-                            val pixels = IntArray(bitmap.width * bitmap.height)
-                            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                            pixels.forEach { px ->
-                                rSum += android.graphics.Color.red(px)
-                                gSum += android.graphics.Color.green(px)
-                                bSum += android.graphics.Color.blue(px)
-                            }
-                            val count = pixels.size.toLong().coerceAtLeast(1L)
-                            val avgColor = Color(
-                                red   = (rSum / count).toInt().coerceIn(0, 255),
-                                green = (gSum / count).toInt().coerceIn(0, 255),
-                                blue  = (bSum / count).toInt().coerceIn(0, 255)
-                            )
-                            bitmap.recycle()
-                            withContext(Dispatchers.Main) {
-                                onCanvasColorExtracted?.invoke(avgColor)
+                            try {
+                                var rSum = 0L; var gSum = 0L; var bSum = 0L
+                                val pixels = IntArray(sampledBitmap.width * sampledBitmap.height)
+                                sampledBitmap.getPixels(pixels, 0, sampledBitmap.width, 0, 0, sampledBitmap.width, sampledBitmap.height)
+                                pixels.forEach { px ->
+                                    rSum += android.graphics.Color.red(px)
+                                    gSum += android.graphics.Color.green(px)
+                                    bSum += android.graphics.Color.blue(px)
+                                }
+                                val count = pixels.size.toLong().coerceAtLeast(1L)
+                                val avgColor = Color(
+                                    red   = (rSum / count).toInt().coerceIn(0, 255),
+                                    green = (gSum / count).toInt().coerceIn(0, 255),
+                                    blue  = (bSum / count).toInt().coerceIn(0, 255)
+                                )
+                                withContext(Dispatchers.Main) {
+                                    latestOnCanvasColorExtracted?.invoke(avgColor)
+                                }
+                            } finally {
+                                sampledBitmap.recycle()
                             }
                         }
                     }
                 } catch (e: Exception) {
+                    bitmap?.recycle()
                     android.util.Log.e("CanvasArtworkPlayer", "Failed to extract canvas color", e)
                 }
             }
         }
     }
-    val currentIsPlaying by rememberUpdatedState(isPlaying)
+    val shouldPlay = isPlaying && isForeground
+    val currentShouldPlay by rememberUpdatedState(shouldPlay)
 
     val exoPlayer = remember {
         val builder = ExoPlayer.Builder(context.applicationContext)
@@ -104,9 +119,25 @@ fun CanvasArtworkPlayer(
         }
     }
 
+    // Track foreground lifecycle so video decoding stops when screen is off or app is backgrounded
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isForeground = true
+                Lifecycle.Event.ON_STOP -> {
+                    isForeground = false
+                    exoPlayer.pause()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Sync play/pause
-    LaunchedEffect(isPlaying) {
-        exoPlayer.playWhenReady = isPlaying
+    LaunchedEffect(shouldPlay) {
+        exoPlayer.playWhenReady = shouldPlay
     }
 
     // Listen for first frame and errors
@@ -144,7 +175,7 @@ fun CanvasArtworkPlayer(
             MediaItem.Builder().setUri(normalized).setMimeType(mimeType).build()
         )
         exoPlayer.prepare()
-        exoPlayer.playWhenReady = currentIsPlaying
+        exoPlayer.playWhenReady = currentShouldPlay
     }
 
     // Release player when composable leaves

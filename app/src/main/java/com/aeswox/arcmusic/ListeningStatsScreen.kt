@@ -9,7 +9,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloat
+import com.aeswox.arcmusic.ui.animations.LibraryHeroKind
+import com.aeswox.arcmusic.ui.animations.LibraryHeroSelection
 import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
+import com.aeswox.arcmusic.ui.animations.clippedBoundsInRoot
+import com.aeswox.arcmusic.ui.animations.unclippedBoundsInRoot
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -25,14 +29,18 @@ import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material3.*
 import com.aeswox.arcmusic.ui.components.HugeIcons
 import androidx.compose.runtime.*
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,11 +84,18 @@ fun ListeningStatsScreenContent(
     bottomPadding: Dp,
     onNavigateBack: () -> Unit = {},
     onNavigateToArtist: (String) -> Unit = {},
-    modifier: Modifier = Modifier
+    availablePrismYears: List<Int> = emptyList(),
+    onOpenArcPrism: (Int) -> Unit = {},
+    modifier: Modifier = Modifier,
+    immersiveModeEnabled: Boolean = true,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
 ) {
     LazyColumn(
         contentPadding = PaddingValues(top = 24.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(32.dp),
+        userScrollEnabled = isHeroInteractive,
         modifier = modifier.physicsBounceOverscroll().fillMaxSize()
     ) {
         item {
@@ -100,7 +115,14 @@ fun ListeningStatsScreenContent(
         }
         if (stats.topArtists.isNotEmpty()) {
             item {
-                TopArtistsSection(artists = stats.topArtists, onArtistClick = onNavigateToArtist)
+                TopArtistsSection(
+                    artists = stats.topArtists,
+                    onArtistClick = onNavigateToArtist,
+                    useHeroMorph = immersiveModeEnabled && onOpenHeroDetails != null,
+                    hiddenHeroItemIds = hiddenHeroItemIds,
+                    isHeroInteractive = isHeroInteractive,
+                    onOpenHeroDetails = onOpenHeroDetails,
+                )
             }
         }
         if (stats.topGenres.isNotEmpty()) {
@@ -111,27 +133,74 @@ fun ListeningStatsScreenContent(
                 )
             }
         }
-        // Listening Personality: dynamic unlock threshold based on time range
+        // Listening Personality: lifetime total & lifetime hour distribution (independent of stats period)
         item {
-            val unlockThreshold = when (stats.timeRange) {
-                TimeRange.DAILY -> 10L
-                TimeRange.WEEKLY -> 120L // 2 hours
-                TimeRange.MONTHLY -> 300L // 5 hours
-                TimeRange.YEARLY -> 600L // 10 hours
-                TimeRange.ALL_TIME -> 600L
-            }
-
-            if (stats.totalMinutes >= unlockThreshold) {
+            if (stats.lifetimeTotalMinutes >= PERSONALITY_UNLOCK_MINUTES) {
                 NightOwlPersonalityCard(
                     minutesByHour = stats.nightOwlMinutesByHour,
                     modifier = Modifier.padding(horizontal = 24.dp)
                 )
             } else {
                 PersonalityLockedCard(
-                    totalMinutes = stats.totalMinutes,
-                    targetMinutes = unlockThreshold,
+                    totalMinutes = stats.lifetimeTotalMinutes,
+                    targetMinutes = PERSONALITY_UNLOCK_MINUTES,
                     modifier = Modifier.padding(horizontal = 24.dp)
                 )
+            }
+        }
+        if (availablePrismYears.isNotEmpty()) {
+            item {
+                ArcPrismArchiveSection(
+                    years = availablePrismYears,
+                    onYearClick = onOpenArcPrism,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArcPrismArchiveSection(
+    years: List<Int>,
+    onYearClick: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val opal = com.aeswox.arcmusic.prism.rememberOpalPalette()
+    GlassCard(modifier = modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Text(
+                text = "Arc Prism Archive",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Revisit your yearly highlights anytime",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(years.size) { idx ->
+                    val y = years[idx]
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .background(opal.archivePillBrush)
+                            .jellyClick {
+                                com.aeswox.arcmusic.ui.haptics.AppHaptics.click()
+                                onYearClick(y)
+                            }
+                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = y.toString(),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                            color = opal.archivePillText
+                        )
+                    }
+                }
             }
         }
     }
@@ -170,16 +239,24 @@ fun TotalListeningTimeCard(
     onTimeRangeSelected: (TimeRange) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val initialPageIndex = remember { TimeRange.entries.indexOf(stats.timeRange).coerceAtLeast(0) }
     val pagerState = androidx.compose.foundation.pager.rememberPagerState(
-        initialPage = 1, // WEEKLY
+        initialPage = initialPageIndex,
         pageCount = { TimeRange.entries.size }
     )
 
-    LaunchedEffect(pagerState.currentPage) {
-        val newRange = TimeRange.entries[pagerState.currentPage]
-        if (stats.timeRange != newRange) {
-            onTimeRangeSelected(newRange)
-        }
+    val currentTimeRange by rememberUpdatedState(stats.timeRange)
+    val currentOnTimeRangeSelected by rememberUpdatedState(onTimeRangeSelected)
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                val newRange = TimeRange.entries[page]
+                if (currentTimeRange != newRange) {
+                    currentOnTimeRangeSelected(newRange)
+                }
+            }
     }
 
     LaunchedEffect(stats.timeRange) {
@@ -355,7 +432,14 @@ fun TimelineActivitySection(
 }
 
 @Composable
-fun TopArtistsSection(artists: List<ArtistStatEntry>, onArtistClick: (String) -> Unit) {
+fun TopArtistsSection(
+    artists: List<ArtistStatEntry>,
+    onArtistClick: (String) -> Unit,
+    useHeroMorph: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
+) {
     Column {
         Text(
             text = "Top Artists",
@@ -386,6 +470,7 @@ fun TopArtistsSection(artists: List<ArtistStatEntry>, onArtistClick: (String) ->
                 modifier = Modifier
                     .physicsBounceOverscroll(isHorizontal = true)
                     .blur(radiusX = (blurAmount * 24f).dp, radiusY = 0.dp),
+                userScrollEnabled = isHeroInteractive,
                 contentPadding = PaddingValues(horizontal = 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(24.dp)
             ) {
@@ -394,18 +479,45 @@ fun TopArtistsSection(artists: List<ArtistStatEntry>, onArtistClick: (String) ->
                 val hours = artist.totalMinutes / 60L
                 val mins  = artist.totalMinutes % 60L
                 val timeText = if (hours > 0) "$hours hr" else "$mins min"
+                val heroId = "stats:artist:${artist.artistName}"
+                if (useHeroMorph) PreloadImmersivePalette(artist.photoUri)
+                var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+                var loadedPainter by remember(artist.photoUri) { mutableStateOf<androidx.compose.ui.graphics.painter.Painter?>(null) }
 
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .width(112.dp)
-                        .jellyClick { onArtistClick(artist.artistName) }
+                        .jellyClick(enabled = isHeroInteractive, showRipple = false) {
+                            if (useHeroMorph) {
+                                val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot() ?: Rect.Zero
+                                val visibleBounds = artworkCoordinates?.takeIf { it.isAttached }?.clippedBoundsInRoot() ?: bounds
+                                onOpenHeroDetails?.invoke(
+                                    LibraryHeroSelection(
+                                        itemId = heroId,
+                                        kind = LibraryHeroKind.Artist,
+                                        targetId = artist.artistName,
+                                        previewTitle = artist.artistName,
+                                        previewArtworkUri = artist.photoUri,
+                                        sourceBounds = bounds,
+                                        sourceCornerRadiusPx = bounds.width / 2f,
+                                        sourceVisibleBounds = visibleBounds,
+                                        previewPainter = loadedPainter,
+                                    )
+                                )
+                            } else {
+                                onArtistClick(artist.artistName)
+                            }
+                        }
                 ) {
                     com.aeswox.arcmusic.ui.components.ArtistImage(
                         model = artist.photoUri,
                         contentDescription = artist.artistName,
+                        onPainterReady = { loadedPainter = it },
                         modifier = Modifier
                             .size(112.dp)
+                            .onGloballyPositioned { artworkCoordinates = it }
+                            .graphicsLayer { alpha = if (heroId in hiddenHeroItemIds) 0f else 1f }
                             .clip(CircleShape)
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -847,6 +959,7 @@ fun PopInText(
                     animatable.snapTo(0f)
                 }
             }
+            val blurRadiusDp = (2f * (1f - animatable.value)).coerceAtLeast(0f)
             Text(
                 text = char.toString(),
                 style = style,
@@ -858,9 +971,15 @@ fun PopInText(
                         translationY = distance * (1f - progress)
                         alpha = progress.coerceIn(0f, 1f)
                     }
-                    .blur(
-                        radiusX = (2f * (1f - animatable.value)).dp,
-                        radiusY = (2f * (1f - animatable.value)).dp
+                    .then(
+                        if (blurRadiusDp > 0f) {
+                            Modifier.blur(
+                                radiusX = blurRadiusDp.dp,
+                                radiusY = blurRadiusDp.dp
+                            )
+                        } else {
+                            Modifier
+                        }
                     )
             )
         }

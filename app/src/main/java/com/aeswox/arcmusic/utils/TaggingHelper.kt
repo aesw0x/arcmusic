@@ -12,12 +12,37 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 object TaggingHelper {
+    private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
     suspend fun downloadImageBytes(urlString: String): ByteArray? = withContext(Dispatchers.IO) {
+        var connection: java.net.HttpURLConnection? = null
         try {
-            URL(urlString).readBytes()
+            connection = (URL(urlString).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+            }
+            val code = connection.responseCode
+            if (code !in 200..299) return@withContext null
+            val contentLength = connection.contentLengthLong
+            if (contentLength > MAX_IMAGE_BYTES) return@withContext null
+            connection.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_IMAGE_BYTES) return@withContext null
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            }
         } catch (e: Throwable) {
             e.printStackTrace()
             null
+        } finally {
+            connection?.disconnect()
         }
     }
 

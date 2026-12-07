@@ -1,9 +1,12 @@
 package com.aeswox.arcmusic
 
+import com.aeswox.arcmusic.ui.animations.HeroMorphArtwork
+import com.aeswox.arcmusic.ui.animations.HeroMorphRenderScope
 import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -17,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,10 +52,21 @@ fun PlaylistDetailsScreen(
     playlistId: String,
     onNavigateBack: () -> Unit,
     onNavigateToShare: (String, String) -> Unit = { _, _ -> },
-    viewModel: MusicViewModel = hiltViewModel()
+    viewModel: MusicViewModel = hiltViewModel(),
+    heroMorphScope: HeroMorphRenderScope? = null,
+    previewTitle: String? = null,
+    previewArtworkUri: String? = null,
+    previewFallbackResId: Int? = null,
+    previewPainter: androidx.compose.ui.graphics.painter.Painter? = null,
+    isHeroInteractive: Boolean = true,
 ) {
-    val playlist by viewModel.getPlaylist(playlistId).collectAsState(initial = null)
-    val tracks by viewModel.getTracksForPlaylist(playlistId).collectAsState(initial = emptyList())
+    val initialPlaylist = remember(playlistId) {
+        viewModel.libraryPlaylists.value.firstOrNull { it.name == playlistId || it.id == playlistId }
+    }
+    val playlistFlow = remember(playlistId) { viewModel.getPlaylist(playlistId) }
+    val tracksFlow = remember(playlistId) { viewModel.getTracksForPlaylist(playlistId) }
+    val playlist by playlistFlow.collectAsState(initial = initialPlaylist)
+    val tracks by tracksFlow.collectAsState(initial = emptyList())
     val currentlyPlaying by viewModel.currentlyPlaying.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -60,8 +75,9 @@ fun PlaylistDetailsScreen(
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
 
     val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val effectiveImmersiveMode = if (heroMorphScope != null) true else immersiveMode
 
-    if (playlist == null) {
+    if (playlist == null && heroMorphScope == null) {
         Box(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
             PlaylistDetailsSkeleton(onNavigateBack = onNavigateBack)
         }
@@ -86,17 +102,22 @@ fun PlaylistDetailsScreen(
     val durationText = if (totalHours > 0) "${totalHours}h ${totalMinutes}m" else "${totalMinutes}m"
 
     val firstTrackWithArt = tracks.firstOrNull { it.albumId != null }
-    val coverUrl = playlist?.coverArtUri
+    val fallbackUrl = "https://lh3.googleusercontent.com/aida-public/AB6AXuDK2gSPmhFiKqcqPLlCJlIp7lxpTt2scS9SuOmzxmZKXa1UQIjSKITZh8tGxaLLsMWtK_rqugpIF6kWjdqifIFpbIHQ51KFkHHGCwprGn7T1jWwAFiUiOgft22mJtHc311emev_Y9qChhO44k-VwJC7dvX80Zs-JHFurqrp7BRfflgHO2uz-vspGyR9BoWhQUaXuELDgddlmK__JFlAjdrkjKUgyxH0SVRHhhE0iqWq7lQMTieDIl6s1Oh1frE5nhxruwt9dXwi3SRK" // Fallback
+    val resolvedArtworkUri = playlist?.coverArtUri
         ?: firstTrackWithArt?.albumId?.let { "content://media/external/audio/albumart/$it" }
-        ?: "https://lh3.googleusercontent.com/aida-public/AB6AXuDK2gSPmhFiKqcqPLlCJlIp7lxpTt2scS9SuOmzxmZKXa1UQIjSKITZh8tGxaLLsMWtK_rqugpIF6kWjdqifIFpbIHQ51KFkHHGCwprGn7T1jWwAFiUiOgft22mJtHc311emev_Y9qChhO44k-VwJC7dvX80Zs-JHFurqrp7BRfflgHO2uz-vspGyR9BoWhQUaXuELDgddlmK__JFlAjdrkjKUgyxH0SVRHhhE0iqWq7lQMTieDIl6s1Oh1frE5nhxruwt9dXwi3SRK" // Fallback
+        ?: previewArtworkUri
+    val coverUrl = resolvedArtworkUri ?: fallbackUrl
+    val resolvedArtworkModel: Any = resolvedArtworkUri ?: previewFallbackResId ?: fallbackUrl
 
     val isDark = isDarkTheme()
-    val rawImmersiveColor by rememberDominantColor(coverUrl, Color(0xFF211F26))
+    val rawImmersiveColor by rememberDominantColor(resolvedArtworkUri, Color(0xFF211F26))
     val immersiveColor = remember(rawImmersiveColor, isDark) { immersiveBackground(rawImmersiveColor, isDark) }
-    val baseAccent by rememberVibrantColor(coverUrl, MaterialTheme.colorScheme.secondary, immersiveColor)
+    val baseAccent by rememberVibrantColor(resolvedArtworkUri, MaterialTheme.colorScheme.secondary, immersiveColor)
     val immersiveAccent = remember(baseAccent, isDark) { darkenTowardBlack(baseAccent, isDark, threshold = 0.60f, maxMix = 0.40f) }
-    LaunchedEffect(immersiveMode, immersiveColor) {
-        viewModel.setImmersiveScrimColor(if (immersiveMode) immersiveColor else null)
+    LaunchedEffect(effectiveImmersiveMode, immersiveColor, heroMorphScope?.isClosing, isHeroInteractive) {
+        if (isHeroInteractive && (heroMorphScope == null || !heroMorphScope.isClosing)) {
+            viewModel.setImmersiveScrimColor(if (effectiveImmersiveMode) immersiveColor else null)
+        }
     }
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -104,22 +125,23 @@ fun PlaylistDetailsScreen(
     val headerCollapsed = rememberImmersiveHeaderSnap(
         listState = listState,
         headerRowCenter = topInset + 36.dp,
-        enabled = immersiveMode
+        enabled = effectiveImmersiveMode
     )
     val actionsVisible = rememberImmersiveHeaderActionsVisible(
         listState = listState,
-        enabled = immersiveMode
+        enabled = effectiveImmersiveMode
     )
 
     val menuItems = remember(playlist, tracks) {
         val list = mutableListOf<MorphingMenuItem>()
-        if (tracks.isNotEmpty() && playlist != null) {
+        val currentPlaylist = playlist
+        if (tracks.isNotEmpty() && currentPlaylist != null) {
             list.add(
                 MorphingMenuItem(
                     text = "Play next",
                     icon = Icons.Default.QueueMusic,
                     onClick = {
-                        viewModel.addSelectedItemsToQueue(listOf("playlist_${playlist!!.name}"), playNext = true)
+                        viewModel.addSelectedItemsToQueue(listOf("playlist_${currentPlaylist.name}"), playNext = true)
                     }
                 )
             )
@@ -128,7 +150,7 @@ fun PlaylistDetailsScreen(
                     text = "Add to queue",
                     icon = Icons.Default.PlaylistAdd,
                     onClick = {
-                        viewModel.addSelectedItemsToQueue(listOf("playlist_${playlist!!.name}"), playNext = false)
+                        viewModel.addSelectedItemsToQueue(listOf("playlist_${currentPlaylist.name}"), playNext = false)
                     }
                 )
             )
@@ -162,36 +184,53 @@ fun PlaylistDetailsScreen(
         modifier = Modifier
             .fillMaxSize()
             .then(
-                if (immersiveMode) Modifier.background(immersiveColor)
+                if (effectiveImmersiveMode) Modifier.background(immersiveColor)
                 else Modifier.systemBarsPadding()
             )
     ) {
-        if (immersiveMode) {
+        if (effectiveImmersiveMode) {
             ImmersiveArtworkBackdrop(
                 listState = listState,
                 immersiveColor = immersiveColor,
-                modifier = Modifier.align(Alignment.TopCenter)
+                modifier = Modifier.align(Alignment.TopCenter),
+                openFactor = heroMorphScope?.openFactor ?: { 1f },
+                isClosing = heroMorphScope?.isClosing == true,
+                includeTopHeroScrim = heroMorphScope != null,
+                heroCropOffsetY = heroMorphScope?.heroCropOffsetY ?: { 0f },
+                bottomBlendAlpha = heroMorphScope?.bottomBlendAlpha ?: { 1f }
             ) {
-                AsyncImage(
-                    model = coverUrl,
+                HeroMorphArtwork(
+                    model = resolvedArtworkModel,
                     contentDescription = "Playlist Cover",
-                    contentScale = ContentScale.Crop,
+                    previewArtworkUri = previewArtworkUri,
+                    previewPainter = previewPainter,
                     modifier = Modifier.fillMaxSize()
                 )
             }
         }
         LazyColumn(
             state = listState,
+            userScrollEnabled = heroMorphScope?.isClosing != true && isHeroInteractive,
             modifier = Modifier
                 .fillMaxSize()
                 .physicsBounceOverscroll()
-                .then(if (immersiveMode) Modifier else Modifier.padding(horizontal = 24.dp)),
+                .then(
+                    if (heroMorphScope != null) {
+                        Modifier.graphicsLayer {
+                            alpha = heroMorphScope.detailAlpha()
+                            translationY = heroMorphScope.detailOffsetY()
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+                .then(if (effectiveImmersiveMode) Modifier else Modifier.padding(horizontal = 24.dp)),
             contentPadding = PaddingValues(
-                top = if (immersiveMode) 0.dp else 104.dp,
-                bottom = if (immersiveMode) bottomPadding + bottomInset else bottomPadding
+                top = if (effectiveImmersiveMode) 0.dp else 104.dp,
+                bottom = if (effectiveImmersiveMode) bottomPadding + bottomInset else bottomPadding
             )
         ) {
-            if (immersiveMode) {
+            if (effectiveImmersiveMode) {
                 item {
                     Box(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
                         Column(
@@ -203,7 +242,7 @@ fun PlaylistDetailsScreen(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = playlist?.name ?: "Unknown Playlist",
+                                text = playlist?.name ?: previewTitle ?: "Unknown Playlist",
                                 style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.ExtraBold),
                                 color = Color.White,
                                 fontSize = 40.sp,
@@ -258,14 +297,14 @@ fun PlaylistDetailsScreen(
                 }
             }
             item {
-                Box(modifier = if (immersiveMode) Modifier.padding(horizontal = 24.dp) else Modifier) {
+                Box(modifier = if (effectiveImmersiveMode) Modifier.padding(horizontal = 24.dp) else Modifier) {
                     PlaylistDetailsInfo(
                         playlist = playlist,
                         coverUrl = coverUrl,
                         tracks = tracks,
                         durationText = durationText,
-                        showArtwork = !immersiveMode,
-                        immersive = immersiveMode,
+                        showArtwork = !effectiveImmersiveMode,
+                        immersive = effectiveImmersiveMode,
                         onPlay = { 
                             AppHaptics.click()
                             viewModel.setCurrentlyPlaying(tracks.firstOrNull(), tracks) 
@@ -279,37 +318,72 @@ fun PlaylistDetailsScreen(
                 }
             }
             item {
-                Box(modifier = if (immersiveMode) Modifier.padding(horizontal = 24.dp) else Modifier) {
+                Box(modifier = if (effectiveImmersiveMode) Modifier.padding(horizontal = 24.dp) else Modifier) {
                     PlaylistTracksList(
                         tracks = tracks,
                         currentlyPlaying = currentlyPlaying,
                         isPlaying = isPlaying,
-                        immersive = immersiveMode,
+                        immersive = effectiveImmersiveMode,
                         onTrackClick = { track -> viewModel.setCurrentlyPlaying(track, tracks) }
                     )
                 }
             }
         }
-        
-        if (immersiveMode) {
+
+        if (effectiveImmersiveMode) {
             ImmersiveTopScrim(
                 listState = listState,
                 color = immersiveColor,
                 height = topInset + 20.dp,
-                modifier = Modifier.align(Alignment.TopCenter)
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .then(
+                        if (heroMorphScope != null) {
+                            Modifier.graphicsLayer {
+                                alpha = heroMorphScope.detailAlpha()
+                                translationY = heroMorphScope.detailOffsetY()
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
             )
         }
 
         PlaylistDetailsHeader(
             onNavigateBack = onNavigateBack, 
             menuItems = menuItems,
-            immersive = immersiveMode,
+            immersive = effectiveImmersiveMode,
             accent = immersiveAccent,
             actionsVisible = actionsVisible,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = if (immersiveMode) topInset + 16.dp else 48.dp, start = 24.dp, end = 24.dp)
+                .then(
+                    if (heroMorphScope != null) {
+                        Modifier.graphicsLayer {
+                            alpha = heroMorphScope.detailAlpha()
+                            translationY = heroMorphScope.detailOffsetY()
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(top = if (effectiveImmersiveMode) topInset + 16.dp else 48.dp, start = 24.dp, end = 24.dp)
         )
+
+        if (heroMorphScope?.isClosing == true) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .align(Alignment.TopCenter)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = heroMorphScope.onReopenFromClosing
+                    )
+            )
+        }
     }
 
     if (showDeleteConfirmDialog) {

@@ -8,4 +8,10 @@ sealed class HeroCardItem {
     data class TrackItem(val track: Track) : HeroCardItem()
     data class AlbumItem(val album: Album) : HeroCardItem()
     data class ArtistItem(val artist: Artist) : HeroCardItem()
+    data class PrismItem(
+        val year: Int,
+        val totalMinutes: Long,
+        val topArtistName: String?,
+        val topArtworkUri: String?
+    ) : HeroCardItem()
 }

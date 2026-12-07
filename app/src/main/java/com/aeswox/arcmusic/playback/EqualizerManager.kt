@@ -110,8 +110,11 @@ class EqualizerManager @Inject constructor(
             // Priority 0 is the recommended standard value. Using Int.MAX_VALUE can conflict
             // with system OEM effects on some devices.
             equalizer = Equalizer(0, audioSessionId).apply {
-                minEqLevel = bandLevelRange[0]
-                maxEqLevel = bandLevelRange[1]
+                val range = bandLevelRange
+                if (range.size >= 2) {
+                    minEqLevel = range[0]
+                    maxEqLevel = range[1]
+                }
                 enabled = _isEnabled.value && !outputDisabledByUsb
             }
             currentAudioSessionId = audioSessionId
@@ -126,8 +129,7 @@ class EqualizerManager @Inject constructor(
                         enabled = _bassBoostEnabled.value && !outputDisabledByUsb
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "BassBoost unavailable: ${e.message}")
-                    isBassBoostSupportedGlobal = false
+                    Log.w(TAG, "BassBoost attach failed: ${e.message}")
                 }
             }
 
@@ -138,8 +140,7 @@ class EqualizerManager @Inject constructor(
                         enabled = _virtualizerEnabled.value && !outputDisabledByUsb
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Virtualizer unavailable: ${e.message}")
-                    isVirtualizerSupportedGlobal = false
+                    Log.w(TAG, "Virtualizer attach failed: ${e.message}")
                 }
             }
 
@@ -175,14 +176,14 @@ class EqualizerManager @Inject constructor(
     fun setOutputDisabledByUsb(disabled: Boolean) {
         if (outputDisabledByUsb == disabled) return
         outputDisabledByUsb = disabled
-        try {
-            equalizer?.enabled = _isEnabled.value && !disabled
-            bassBoost?.enabled = _bassBoostEnabled.value && !disabled
-            virtualizer?.enabled = _virtualizerEnabled.value && !disabled
-            loudnessEnhancer?.enabled = _loudnessEnabled.value && !disabled
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to update audio effects for USB output", e)
-        }
+        runCatching { equalizer?.enabled = _isEnabled.value && !disabled }
+            .onFailure { Log.e(TAG, "Failed to update Equalizer for USB output", it) }
+        runCatching { bassBoost?.enabled = _bassBoostEnabled.value && !disabled }
+            .onFailure { Log.e(TAG, "Failed to update BassBoost for USB output", it) }
+        runCatching { virtualizer?.enabled = _virtualizerEnabled.value && !disabled }
+            .onFailure { Log.e(TAG, "Failed to update Virtualizer for USB output", it) }
+        runCatching { loudnessEnhancer?.enabled = _loudnessEnabled.value && !disabled }
+            .onFailure { Log.e(TAG, "Failed to update LoudnessEnhancer for USB output", it) }
     }
 
     fun setBandLevel(uiBandIndex: Int, level: Int) {
@@ -211,13 +212,18 @@ class EqualizerManager @Inject constructor(
 
     private fun applyBandLevels(uiLevels: List<Int>) {
         val eq = equalizer ?: return
-        val deviceBandCount = eq.numberOfBands.toInt()
+        val deviceBandCount = try {
+            eq.numberOfBands.toInt()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to query numberOfBands", e)
+            return
+        }
         if (deviceBandCount <= 0) return
 
         if (deviceBandCount >= NUM_UI_BANDS) {
             // Device has same or more bands – apply 1:1
             uiLevels.forEachIndexed { index, level ->
-                applyBandLevelDirect(index, level)
+                applyBandLevelDirect(index, level, deviceBandCount)
             }
         } else {
             // Device has fewer bands (e.g. 5 bands) – average UI bands into device bands
@@ -230,14 +236,14 @@ class EqualizerManager @Inject constructor(
                 for (ui in startUi until endUi) {
                     if (ui < uiLevels.size) { sum += uiLevels[ui]; count++ }
                 }
-                applyBandLevelDirect(deviceBand, if (count > 0) sum / count else 0)
+                applyBandLevelDirect(deviceBand, if (count > 0) sum / count else 0, deviceBandCount)
             }
         }
     }
 
-    private fun applyBandLevelDirect(bandIndex: Int, normalizedLevel: Int) {
+    private fun applyBandLevelDirect(bandIndex: Int, normalizedLevel: Int, deviceBandCount: Int) {
         val eq = equalizer ?: return
-        if (bandIndex >= eq.numberOfBands) return
+        if (bandIndex !in 0 until deviceBandCount) return
 
         // Convert normalized ±15 dB to device millibel range
         // Formula: map [-15, +15] → [minEqLevel, maxEqLevel]
@@ -317,14 +323,10 @@ class EqualizerManager @Inject constructor(
     // ---------- Release ----------
 
     fun release() {
-        try {
-            equalizer?.release()
-            bassBoost?.release()
-            virtualizer?.release()
-            loudnessEnhancer?.release()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing audio effects", e)
-        }
+        runCatching { equalizer?.release() }.onFailure { Log.e(TAG, "Error releasing Equalizer", it) }
+        runCatching { bassBoost?.release() }.onFailure { Log.e(TAG, "Error releasing BassBoost", it) }
+        runCatching { virtualizer?.release() }.onFailure { Log.e(TAG, "Error releasing Virtualizer", it) }
+        runCatching { loudnessEnhancer?.release() }.onFailure { Log.e(TAG, "Error releasing LoudnessEnhancer", it) }
         equalizer = null
         bassBoost = null
         virtualizer = null

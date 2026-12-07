@@ -22,6 +22,7 @@ import com.google.android.gms.nearby.connection.Strategy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,8 +75,8 @@ class NearbySharingManager @Inject constructor(
         prefs.edit().putString("device_unique_id", newId).apply()
         newId
     }
-    private val coroutineScope = CoroutineScope(Dispatchers.IO)
-    private val processingJobs = mutableListOf<kotlinx.coroutines.Job>()
+    private val coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val processingJobs = java.util.Collections.synchronizedList(mutableListOf<kotlinx.coroutines.Job>())
 
     private val _sharingState = MutableStateFlow(SharingState.IDLE)
     val sharingState: StateFlow<SharingState> = _sharingState.asStateFlow()
@@ -115,6 +116,7 @@ class NearbySharingManager @Inject constructor(
     @Volatile private var passiveDiscovering = false
     @Volatile private var passiveSessionStarting = false
     @Volatile private var pendingEndpointId: String? = null
+    @Volatile private var passiveRetryCount = 0
     private var passiveRetryJob: kotlinx.coroutines.Job? = null
 
     /** Keeps Nearby ready for NFC initiated connections while the app is in the foreground. */
@@ -124,12 +126,14 @@ class NearbySharingManager @Inject constructor(
         if (!enabled) {
             passiveRetryJob?.cancel()
             passiveRetryJob = null
+            passiveRetryCount = 0
             stopAdvertising()
             stopDiscovery()
             passiveAdvertising = false
             passiveDiscovering = false
             return
         }
+        passiveRetryCount = 0
         ensurePassiveListening()
     }
 
@@ -157,9 +161,14 @@ class NearbySharingManager @Inject constructor(
                 stopDiscovery()
                 passiveAdvertising = false
                 passiveDiscovering = false
-                delay(500)
-                ensurePassiveListening()
+                if (passiveRetryCount < 5) {
+                    val backoffMs = minOf(30_000L, 1_500L shl passiveRetryCount)
+                    passiveRetryCount++
+                    delay(backoffMs)
+                    ensurePassiveListening()
+                }
             } else {
+                passiveRetryCount = 0
                 passiveSessionStarting = false
                 if (passiveListeningShowsState && _sharingState.value == SharingState.IDLE) {
                     _sharingState.value = SharingState.DISCOVERING
@@ -169,9 +178,11 @@ class NearbySharingManager @Inject constructor(
     }
 
     // Store expected metadata by Payload ID (for receiving)
-    private val expectedMetadata = mutableMapOf<Long, JSONObject>()
-    // Store sent payloads to track when to delete temp zips
-    private val sentFiles = mutableMapOf<Long, File>()
+    private val expectedMetadata = java.util.concurrent.ConcurrentHashMap<Long, JSONObject>()
+    // Store completed files whose metadata arrived slightly later
+    private val pendingCompletedFiles = java.util.concurrent.ConcurrentHashMap<Long, Pair<android.net.Uri?, File?>>()
+    // Store sent payloads to track when to delete temp files
+    private val sentFiles = java.util.concurrent.ConcurrentHashMap<Long, File>()
 
     @Volatile
     private var expectedNfcToken: String? = null
@@ -203,8 +214,10 @@ class NearbySharingManager @Inject constructor(
         currentPayload = null
         payloadQueue.clear()
         activePayloads.clear()
+        sentFiles.values.forEach { if (it.exists()) runCatching { it.delete() } }
         sentFiles.clear()
         expectedMetadata.clear()
+        pendingCompletedFiles.clear()
         incomingFiles.clear()
         incomingUris.clear()
         totalFileCount = 0
@@ -224,18 +237,21 @@ class NearbySharingManager @Inject constructor(
         ensurePassiveListening()
     }
 
-    private val payloadQueue = mutableListOf<com.aeswox.arcmusic.db.entities.Track>()
+    private val payloadQueue = java.util.Collections.synchronizedList(mutableListOf<com.aeswox.arcmusic.db.entities.Track>())
     @Volatile
     private var activeEndpointId: String? = null
 
     // Unified progress tracking across all files in a batch
-    private var totalFileCount = 0
-    private var completedFileCount = 0
-    private val filePayloadIds = mutableSetOf<Long>() // only actual file payloads, not metadata bytes
+    @Volatile private var totalFileCount = 0
+    @Volatile private var completedFileCount = 0
+    private val filePayloadIds: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet() // only actual file payloads, not metadata bytes
 
     private fun processNextInQueue() {
         val endpointId = activeEndpointId ?: return
-        if (payloadQueue.isEmpty()) {
+        val nextTrack = synchronized(payloadQueue) {
+            if (payloadQueue.isEmpty()) null else payloadQueue.removeAt(0)
+        }
+        if (nextTrack == null) {
             // All tracks sent — switch to COMPLETED and disconnect
             _sharingState.value = SharingState.COMPLETED
             updateTransferService(SharingState.IDLE)
@@ -254,28 +270,44 @@ class NearbySharingManager @Inject constructor(
             }
             return
         }
-        val track = payloadQueue.removeAt(0)
-        sendTrackFile(endpointId, track)
+        sendTrackFile(endpointId, nextTrack)
     }
+
+    @Volatile private var lastServiceNotifyTimeMs = 0L
+    @Volatile private var lastServiceProgressPct = -1
+    @Volatile private var lastServiceWasTransferring = false
 
     private fun updateTransferService(state: SharingState, progress: Float = 0f) {
         val intent = Intent(context, NearbyTransferService::class.java)
         if (state == SharingState.TRANSFERRING) {
-            intent.putExtra("PROGRESS", (progress * 100).toInt())
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            val pct = (progress * 100).toInt().coerceIn(0, 100)
+            val now = android.os.SystemClock.elapsedRealtime()
+            val shouldSend = !lastServiceWasTransferring || pct >= 100 ||
+                (pct != lastServiceProgressPct && now - lastServiceNotifyTimeMs >= 500L)
+            if (!shouldSend) return
+            intent.putExtra("PROGRESS", pct)
+            val started = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.isSuccess
+            if (started) {
+                lastServiceWasTransferring = true
+                lastServiceProgressPct = pct
+                lastServiceNotifyTimeMs = now
             }
-        } else {
-            intent.action = "STOP"
-            context.startService(intent)
+        } else if (lastServiceWasTransferring) {
+            lastServiceWasTransferring = false
+            lastServiceProgressPct = -1
+            runCatching { context.stopService(intent) }
         }
     }
 
-    private val incomingFiles = mutableMapOf<Long, File>()
-    private val incomingUris = mutableMapOf<Long, android.net.Uri>()
-    private val activePayloads = mutableSetOf<Long>()
+    private val incomingFiles = java.util.concurrent.ConcurrentHashMap<Long, File>()
+    private val incomingUris = java.util.concurrent.ConcurrentHashMap<Long, android.net.Uri>()
+    private val activePayloads: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private val actualPayloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
@@ -284,14 +316,26 @@ class NearbySharingManager @Inject constructor(
             _isReceiving.value = true
             activePayloads.add(payload.id)
             _sharingState.value = SharingState.TRANSFERRING
-            updateTransferService(SharingState.TRANSFERRING, 0f)
-            
+
             if (payload.type == Payload.Type.BYTES) {
-                val jsonStr = String(payload.asBytes()!!, Charsets.UTF_8)
                 try {
+                    val bytes = payload.asBytes() ?: run {
+                        activePayloads.remove(payload.id)
+                        return
+                    }
+                    val jsonStr = String(bytes, Charsets.UTF_8)
                     val json = JSONObject(jsonStr)
                     if (json.has("payloadId")) {
-                        expectedMetadata[json.getLong("payloadId")] = json
+                        val targetPayloadId = json.getLong("payloadId")
+                        val pendingFile = pendingCompletedFiles.remove(targetPayloadId)
+                        if (pendingFile != null) {
+                            val job = coroutineScope.launch {
+                                importMediaUseCase.processReceivedPayload(pendingFile.first, pendingFile.second, json)
+                            }
+                            processingJobs.add(job)
+                        } else {
+                            expectedMetadata[targetPayloadId] = json
+                        }
                         val type = json.optString("type")
                         if (json.has("totalCount")) {
                             totalFileCount = json.getInt("totalCount")
@@ -311,10 +355,12 @@ class NearbySharingManager @Inject constructor(
                         activePayloads.remove(payload.id)
                     }
                 } catch (e: Exception) {
+                    activePayloads.remove(payload.id)
                     e.printStackTrace()
                 }
             } else if (payload.type == Payload.Type.FILE) {
                 filePayloadIds.add(payload.id)
+                updateTransferService(SharingState.TRANSFERRING, 0f)
                 payload.asFile()?.asUri()?.let { uri ->
                     incomingUris[payload.id] = uri
                 } ?: payload.asFile()?.asJavaFile()?.let { file ->
@@ -346,20 +392,19 @@ class NearbySharingManager @Inject constructor(
                     }
                 }
                 
-                val receivedUri = incomingUris[update.payloadId]
-                val receivedFile = incomingFiles[update.payloadId]
+                val receivedUri = incomingUris.remove(update.payloadId)
+                val receivedFile = incomingFiles.remove(update.payloadId)
                 
                 if (receivedUri != null || receivedFile != null) {
-                    val metadata = expectedMetadata[update.payloadId]
+                    val metadata = expectedMetadata.remove(update.payloadId)
                     if (metadata != null) {
                         val job = coroutineScope.launch {
                             importMediaUseCase.processReceivedPayload(receivedUri, receivedFile, metadata)
                         }
                         processingJobs.add(job)
-                        expectedMetadata.remove(update.payloadId)
+                    } else {
+                        pendingCompletedFiles[update.payloadId] = receivedUri to receivedFile
                     }
-                    incomingUris.remove(update.payloadId)
-                    incomingFiles.remove(update.payloadId)
                 }
 
                 if (activePayloads.isEmpty()) {
@@ -370,8 +415,8 @@ class NearbySharingManager @Inject constructor(
                     } else {
                         // All payloads processed — finalize and reset connection
                         coroutineScope.launch {
-                            kotlinx.coroutines.joinAll(*processingJobs.toTypedArray())
-                            processingJobs.clear()
+                            val jobsSnapshot = synchronized(processingJobs) { processingJobs.toList().also { processingJobs.clear() } }
+                            kotlinx.coroutines.joinAll(*jobsSnapshot.toTypedArray())
                             importMediaUseCase.finalizeImport()
                             _sharingState.value = SharingState.COMPLETED
                             activeEndpointId?.let { connectionsClient.disconnectFromEndpoint(it) }
@@ -386,25 +431,23 @@ class NearbySharingManager @Inject constructor(
                     }
                 }
                 
-                sentFiles[update.payloadId]?.let { file ->
-                    if (file.exists() && file.name.endsWith(".zip")) {
-                        file.delete()
+                sentFiles.remove(update.payloadId)?.let { file ->
+                    if (file.exists() && (file.name.endsWith(".zip") || file.name.endsWith(".m3u"))) {
+                        runCatching { file.delete() }
                     }
-                    sentFiles.remove(update.payloadId)
                 }
             } else if (update.status == PayloadTransferUpdate.Status.FAILURE || update.status == PayloadTransferUpdate.Status.CANCELED) {
                 incomingUris.remove(update.payloadId)
-                incomingFiles[update.payloadId]?.let { file ->
-                    if (file.exists()) file.delete()
+                incomingFiles.remove(update.payloadId)?.let { file ->
+                    if (file.exists()) runCatching { file.delete() }
                 }
-                incomingFiles.remove(update.payloadId)
+                pendingCompletedFiles.remove(update.payloadId)
                 
-                sentFiles[update.payloadId]?.let { file ->
-                    if (file.exists() && file.name.endsWith(".zip")) {
-                        file.delete()
+                sentFiles.remove(update.payloadId)?.let { file ->
+                    if (file.exists() && (file.name.endsWith(".zip") || file.name.endsWith(".m3u"))) {
+                        runCatching { file.delete() }
                     }
                 }
-                sentFiles.remove(update.payloadId)
                 
                 activePayloads.remove(update.payloadId)
                 if (activePayloads.isEmpty()) {
@@ -546,6 +589,7 @@ class NearbySharingManager @Inject constructor(
                             val m3uFile = File(context.cacheDir, "playlist_${System.currentTimeMillis()}.m3u")
                             m3uFile.writeText(sb.toString())
                             val m3uPayload = Payload.fromFile(m3uFile)
+                            sentFiles[m3uPayload.id] = m3uFile
                             
                             val m3uMetadata = JSONObject().apply {
                                 put("type", "playlist_m3u")
@@ -600,7 +644,12 @@ class NearbySharingManager @Inject constructor(
 
     private fun sendTrackFile(endpointId: String, track: com.aeswox.arcmusic.db.entities.Track) {
         val file = File(track.filePath)
-        if (!file.exists()) return
+        if (!file.exists()) {
+            totalFileCount = (totalFileCount - 1).coerceAtLeast(0)
+            _totalTransferCount.value = totalFileCount
+            processNextInQueue()
+            return
+        }
 
         // This field is also used by the global progress pill; publish the active sender-side track.
         _currentTransferTitle.value = track.title
@@ -832,17 +881,34 @@ class NearbySharingManager @Inject constructor(
         payloadIds.addAll(expectedMetadata.keys)
         payloadIds.addAll(sentFiles.keys)
         payloadIds.addAll(incomingFiles.keys)
+        payloadIds.addAll(incomingUris.keys)
+        payloadIds.addAll(activePayloads)
         for (id in payloadIds) {
             connectionsClient.cancelPayload(id)
         }
+        payloadQueue.clear()
+        activePayloads.clear()
+        filePayloadIds.clear()
+        expectedMetadata.clear()
+        pendingCompletedFiles.clear()
+        incomingFiles.values.forEach { if (it.exists()) runCatching { it.delete() } }
+        incomingFiles.clear()
+        incomingUris.clear()
+        sentFiles.values.forEach { if (it.exists() && (it.name.endsWith(".zip") || it.name.endsWith(".m3u"))) runCatching { it.delete() } }
+        sentFiles.clear()
+        totalFileCount = 0
+        completedFileCount = 0
+
         activeEndpointId?.let { connectionsClient.disconnectFromEndpoint(it) }
         activeEndpointId = null
         
         _sharingState.value = SharingState.IDLE
         _transferProgress.value = 0f
+        _totalTransferCount.value = 0
+        _completedTransferCount.value = 0
         _currentTransferTitle.value = null
+        _isReceiving.value = false
         updateTransferService(SharingState.IDLE)
-        activeEndpointId = null
         ensurePassiveListening()
     }
 

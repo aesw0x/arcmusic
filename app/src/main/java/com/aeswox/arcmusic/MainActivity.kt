@@ -7,8 +7,17 @@ import com.aeswox.arcmusic.sharing.NearbySharingManager
 import com.aeswox.arcmusic.sharing.SharingState
 import com.aeswox.arcmusic.sharing.hasNearbyConnectionPermissions
 import com.aeswox.arcmusic.db.entities.getQualityBadgeResId
-import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
+import com.aeswox.arcmusic.ui.animations.CachedBlurEffect
+import com.aeswox.arcmusic.ui.animations.FrostedHeroMorphOverlay
+import com.aeswox.arcmusic.ui.animations.HeroMorphStackState
+import com.aeswox.arcmusic.ui.animations.HeroPainterCache
+import com.aeswox.arcmusic.ui.animations.LibraryHeroKind
+import com.aeswox.arcmusic.ui.animations.LibraryHeroSelection
 import com.aeswox.arcmusic.ui.animations.NavTransitions
+import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
+import com.aeswox.arcmusic.ui.animations.rememberHeroMorphStackState
+import com.aeswox.arcmusic.ui.animations.clippedBoundsInRoot
+import com.aeswox.arcmusic.ui.animations.unclippedBoundsInRoot
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import androidx.compose.ui.draw.shadow
@@ -39,6 +48,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -83,6 +93,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
@@ -91,7 +102,13 @@ import androidx.compose.animation.AnimatedVisibilityScope
 
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.zIndex
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
@@ -185,7 +202,30 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        requestMaxRefreshRate()
         syncGlobalNfcListening()
+    }
+
+    private fun requestMaxRefreshRate() {
+        runCatching {
+            val currentDisplay = display ?: return
+            val activeMode = currentDisplay.mode
+            val bestMode = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == activeMode.physicalWidth &&
+                        it.physicalHeight == activeMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            // Prefer the display's max refresh rate during active animations without hard-pinning
+            // preferredDisplayModeId, allowing LTPO/VRR panels to step down to save power when idle.
+            if (window.attributes.preferredRefreshRate != bestMode.refreshRate) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = 0
+                    preferredRefreshRate = bestMode.refreshRate
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -261,8 +301,10 @@ class MainActivity : ComponentActivity() {
             nfcReaderActive = false
         }
 
+        val currentSharingState = nearbySharingManager.sharingState.value
+        val activeTransfer = currentSharingState == SharingState.CONNECTED || currentSharingState == SharingState.TRANSFERRING
         val shouldRunNearby = nearbySessionRequested &&
-            (!nearbySessionForegroundOnly || activityResumed) &&
+            (activityResumed || activeTransfer) &&
             hasPermissions
 
         if (sendScreenActive) {
@@ -304,6 +346,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        requestMaxRefreshRate()
         setContent {
             val viewModel: MusicViewModel = hiltViewModel()
             val themeMode by viewModel.themeMode.collectAsState()
@@ -463,19 +506,6 @@ class MainActivity : ComponentActivity() {
                         val bloomProgress = ((splashProgress.value - 1.6f) / 0.4f).coerceIn(0f, 1f)
                         glowIntensity * bloomProgress
                     }
-                    
-                    val view = androidx.compose.ui.platform.LocalView.current
-                    if (!view.isInEditMode) {
-                        val window = this@MainActivity.window
-                        val baseBgLuminance = MaterialTheme.colorScheme.background.luminance()
-                        val glowLuminance = glowColor.luminance()
-                        val effectiveLuminance = glowLuminance * effectiveGlowIntensity + baseBgLuminance * (1f - effectiveGlowIntensity)
-                        val isLightBg = effectiveLuminance > 0.5f
-                        
-                        androidx.compose.runtime.SideEffect {
-                            androidx.core.view.WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = isLightBg
-                        }
-                    }
 
                     val hasCompletedOnboarding by viewModel.hasCompletedOnboarding.collectAsState()
                     if (hasCompletedOnboarding == null) {
@@ -497,6 +527,9 @@ class MainActivity : ComponentActivity() {
                     var isLibrarySelectionMode by rememberSaveable { mutableStateOf(false) }
                     var showCreatePlaylistFlow by rememberSaveable { mutableStateOf(false) }
                     var selectedGenre by rememberSaveable { mutableStateOf<String?>(null) }
+
+                    val homeHeroStack = rememberHeroMorphStackState()
+                    var routeHeroActive by remember { mutableStateOf(false) }
                     
                     val navBackStackEntry by navController.currentBackStackEntryAsState()
                     val currentRoute = navBackStackEntry?.destination?.route ?: startDest
@@ -521,7 +554,19 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     val showWelcomeOverlay by viewModel.showWelcomeOverlay.collectAsState()
-                    val isNavBarVisible = currentRoute == "home" && !isLibrarySelectionMode && currentTab in 0..2 && selectedGenre == null
+                    val libraryHeroDetailsVisible = homeHeroStack.hasAnySession && currentRoute == "home"
+                    val hideNavBarForHero = homeHeroStack.hasActiveSession && currentRoute == "home"
+                    val baseNavBarVisible = currentRoute == "home" && !isLibrarySelectionMode && currentTab in 0..2 && selectedGenre == null
+                    val isNavBarVisible = baseNavBarVisible && !hideNavBarForHero
+                    val navBarHeroHideProgressState = animateFloatAsState(
+                        targetValue = if (hideNavBarForHero) 1f else 0f,
+                        animationSpec = if (hideNavBarForHero) {
+                            spring(dampingRatio = 0.85f, stiffness = 420f)
+                        } else {
+                            spring(dampingRatio = 0.68f, stiffness = 340f)
+                        },
+                        label = "floatingNavBarHeroSlide"
+                    )
 
                     // Immersive bottom-chrome tint. On artist/album/playlist detail pages with Immersive UI
                     // enabled, the bottom scrim AND the mini-player glass tint themselves to the page's
@@ -532,14 +577,59 @@ class MainActivity : ComponentActivity() {
                     val immersiveModeOn by viewModel.immersiveModeEnabled.collectAsState()
                     val onImmersiveRoute = currentRoute.startsWith("artist_details") ||
                         currentRoute.startsWith("album_details") ||
-                        currentRoute.startsWith("playlist_details")
+                        currentRoute.startsWith("playlist_details") ||
+                        hideNavBarForHero ||
+                        routeHeroActive
+
+                    val view = androidx.compose.ui.platform.LocalView.current
+                    if (!view.isInEditMode) {
+                        val window = this@MainActivity.window
+                        val baseBgLuminance = MaterialTheme.colorScheme.background.luminance()
+                        val glowLuminance = glowColor.luminance()
+                        val effectiveLuminance = glowLuminance * effectiveGlowIntensity + baseBgLuminance * (1f - effectiveGlowIntensity)
+                        val isLightBg = effectiveLuminance > 0.5f
+                        val forceDarkStatusBar = (immersiveModeOn && onImmersiveRoute) || isPlayerExpanded
+                        val isLightStatusBars = !forceDarkStatusBar && isLightBg
+
+                        LaunchedEffect(isLightStatusBars, isLightBg, forceDarkStatusBar) {
+                            this@MainActivity.enableEdgeToEdge(
+                                statusBarStyle = if (isLightStatusBars) {
+                                    androidx.activity.SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                                } else {
+                                    androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                                },
+                                navigationBarStyle = if (isLightBg && !forceDarkStatusBar) {
+                                    androidx.activity.SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                                } else {
+                                    androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                                }
+                            )
+                            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = isLightStatusBars
+                        }
+                    }
+
+                    LaunchedEffect(currentTab, selectedGenre) {
+                        homeHeroStack.clearAll()
+                    }
+
+                    LaunchedEffect(immersiveModeOn) {
+                        if (!immersiveModeOn) {
+                            homeHeroStack.clearAll()
+                        }
+                    }
+
+                    LaunchedEffect(homeHeroStack.hasAnySession, currentRoute) {
+                        if (!homeHeroStack.hasAnySession && currentRoute == "home") {
+                            viewModel.setImmersiveScrimColor(null)
+                        }
+                    }
                     val themeScrimColor = MaterialTheme.colorScheme.background
                     val scrimTarget = if (immersiveModeOn && onImmersiveRoute) {
                         immersiveScrimColor ?: themeScrimColor
                     } else {
                         themeScrimColor
                     }
-                    val scrimColor by androidx.compose.animation.animateColorAsState(
+                    val scrimColorState = androidx.compose.animation.animateColorAsState(
                         targetValue = scrimTarget,
                         animationSpec = tween(durationMillis = 600),
                         label = "immersiveScrimColor"
@@ -552,16 +642,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     
-                    // Raw (target) offset â€” driven by nav-bar visibility and library selection mode
+                    // Raw (target) offset — driven by nav-bar visibility and library selection mode
+                    val bottomInsetPadding = innerPadding.calculateBottomPadding()
                     val rawBottomOffset = if (isNavBarVisible || isLibrarySelectionMode) {
-                        90.dp + innerPadding.calculateBottomPadding()
+                        90.dp + bottomInsetPadding
                     } else {
-                        24.dp + innerPadding.calculateBottomPadding()
+                        24.dp + bottomInsetPadding
+                    }
+                    val homeRawBottomOffset = if (baseNavBarVisible || isLibrarySelectionMode) {
+                        90.dp + bottomInsetPadding
+                    } else {
+                        24.dp + bottomInsetPadding
                     }
 
                     // Smooth spring transition so the miniplayer glides when the nav bar
                     // appears / disappears instead of jumping instantly.
-                    val bottomOffset by animateDpAsState(
+                    val bottomOffsetState = animateDpAsState(
                         targetValue = rawBottomOffset,
                         animationSpec = spring(
                             dampingRatio = Spring.DampingRatioNoBouncy,
@@ -572,7 +668,7 @@ class MainActivity : ComponentActivity() {
 
                     // Animate the mini-player's height contribution to content padding so
                     // lists don't jump when the player appears / disappears.
-                    val rawMiniPlayerHeightContrib = if (isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding") 80.dp else 0.dp
+                    val rawMiniPlayerHeightContrib = if (isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism") 80.dp else 0.dp
                     val animMiniPlayerHeightContrib by animateDpAsState(
                         targetValue = rawMiniPlayerHeightContrib,
                         animationSpec = spring(
@@ -581,7 +677,7 @@ class MainActivity : ComponentActivity() {
                         ),
                         label = "miniPlayerHeightContrib"
                     )
-                    val contentBottomPadding = bottomOffset + animMiniPlayerHeightContrib
+                    val contentBottomPadding = homeRawBottomOffset + animMiniPlayerHeightContrib
 
                     @OptIn(ExperimentalSharedTransitionApi::class)
                     SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
@@ -592,7 +688,7 @@ class MainActivity : ComponentActivity() {
                                 
                                 com.aeswox.arcmusic.ui.components.PlayerBottomSheet(
                                     isExpanded = isPlayerExpanded,
-                                    isVisible = isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding",
+                                    isVisible = isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism",
                                     onExpand = { viewModel.setPlayerExpanded(true) },
                                     onCollapse = { viewModel.setPlayerExpanded(false) },
                                     onSwipeUp = null, // Queue is now in-screen inside ArcNowPlayingScreen
@@ -601,18 +697,20 @@ class MainActivity : ComponentActivity() {
                                         viewModel.pause()
                                     },
                                     miniPlayerHeight = 80.dp,
-                                    bottomOffset = bottomOffset,
+                                    bottomOffset = rawBottomOffset,
+                                    bottomOffsetProvider = { bottomOffsetState.value },
                                     miniPlayerContent = {
-                                        if (isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding") {
+                                        val activeTrack = currentlyPlaying
+                                        if (isMiniPlayerVisible && activeTrack != null && currentRoute != "onboarding" && currentRoute != "arc_prism") {
                                             MiniPlayer(
-                                                title = currentlyPlaying!!.title,
-                                                artist = currentlyPlaying!!.artist,
-                                                imageUrl = currentlyPlaying!!.artworkUri ?: currentlyPlaying!!.albumId?.let { "content://media/external/audio/albumart/$it" } ?: "",
+                                                title = activeTrack.title,
+                                                artist = activeTrack.artist,
+                                                imageUrl = activeTrack.artworkUri ?: activeTrack.albumId?.let { "content://media/external/audio/albumart/$it" } ?: "",
                                                 hazeState = hazeState, 
                                                 tintTransparency = tintTransparency, 
                                                 noiseFactor = noiseFactor, 
                                                 immersive = immersiveModeOn && onImmersiveRoute,
-                                                immersiveBg = scrimColor,
+                                                immersiveBg = scrimColorState.value,
                                                 isPlaying = isPlaying,
                                                 onPlayPauseClick = { viewModel.togglePlayPause() },
                                                 onSkipNextClick = { viewModel.skipToNext() },
@@ -661,7 +759,11 @@ class MainActivity : ComponentActivity() {
                                     modifier = Modifier.fillMaxSize()
                                 ) {
                                     Box(modifier = Modifier.fillMaxSize()) {
-                                        Box(modifier = Modifier.fillMaxSize().applyHazeAndBackdrop(hazeState = hazeState)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .applyHazeAndBackdrop(hazeState = hazeState)
+                                        ) {
                                             AnimatedGlowBackground(glowIntensity = effectiveGlowIntensity, color = glowColor)
                                             NavHost(
                                                 navController = navController,
@@ -720,38 +822,71 @@ class MainActivity : ComponentActivity() {
                                                     androidx.compose.runtime.CompositionLocalProvider(
                                                         LocalNavAnimatedVisibilityScope provides this
                                                     ) {
+                                                        val backgroundBlurProgressState = animateFloatAsState(
+                                                            targetValue = if (homeHeroStack.hasActiveSession && currentRoute == "home") 1f else 0f,
+                                                            animationSpec = spring(
+                                                                dampingRatio = 0.9f,
+                                                                stiffness = 310f
+                                                            ),
+                                                            label = "libraryBackgroundBlur"
+                                                        )
+                                                        val maxBackgroundBlurRadiusPx = with(LocalDensity.current) { 12.dp.toPx() }
+                                                        val homeBlurEffect = remember { CachedBlurEffect() }
                                                         Box(modifier = Modifier.fillMaxSize()) {
-                                                            MusicHomeScreen(
-                                                                innerPadding = innerPadding,
-                                                                currentTab = currentTab,
-                                                                onTabSelected = { 
-                                                                    currentTab = it
-                                                                    if (it != 1) selectedGenre = null
-                                                                },
-                                                                selectedGenre = selectedGenre,
-                                                                onGenreSelected = { selectedGenre = it },
-                                                                isLibrarySelectionMode = isLibrarySelectionMode,
-                                                                onLibrarySelectionModeChange = { isLibrarySelectionMode = it },
-                                                                showCreatePlaylistFlow = showCreatePlaylistFlow,
-                                                                onShowCreatePlaylistFlowChange = { showCreatePlaylistFlow = it },
-                                                                bottomPadding = contentBottomPadding,
-                                        onNavigateToCollectionGrowth = { navController.navigate("collection_growth") },
-                                        onNavigateToCollectionHealth = { navController.navigate("collection_health") },
-                                        tintTransparency = tintTransparency,
-                                        noiseFactor = noiseFactor,
-                                        glowIntensity = glowIntensity,
-                                        onNavigateToSettings = { navController.navigate("settings") },
-                                        onNavigateToAlbumDetails = { albumId -> navController.navigate("album_details/${android.net.Uri.encode(albumId)}") },
-                                        onNavigateToPlaylistDetails = { playlistId -> navController.navigate("playlist_details/${android.net.Uri.encode(playlistId)}") },
-                                        onNavigateToArtistDetails = { artistId -> navController.navigate("artist_details/${android.net.Uri.encode(artistId)}") },
-                                        onNavigateToShare = { type, id -> navController.navigate("share?type=$type&id=$id") },
-                                         onNavigateToQueue = {}, // Queue is now in-screen inside now playing
-                                        onNavigateToEditMetadata = { trackId -> navController.navigate("edit_metadata/$trackId?readOnly=true") },
-                                        onNavigateToReceive = { navController.navigate("receive") },
-                                        viewModel = viewModel
-                                    )
-                                }
-                            }
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .fillMaxSize()
+                                                                    .graphicsLayer {
+                                                                        val radiusPx = maxBackgroundBlurRadiusPx *
+                                                                            backgroundBlurProgressState.value.coerceIn(0f, 1f)
+                                                                        renderEffect = homeBlurEffect.get(radiusPx)
+                                                                    }
+                                                            ) {
+                                                                MusicHomeScreen(
+                                                                    innerPadding = innerPadding,
+                                                                    currentTab = currentTab,
+                                                                    onTabSelected = {
+                                                                        currentTab = it
+                                                                        if (it != 1) selectedGenre = null
+                                                                    },
+                                                                    selectedGenre = selectedGenre,
+                                                                    onGenreSelected = { selectedGenre = it },
+                                                                    isLibrarySelectionMode = isLibrarySelectionMode,
+                                                                    onLibrarySelectionModeChange = { isLibrarySelectionMode = it },
+                                                                    showCreatePlaylistFlow = showCreatePlaylistFlow,
+                                                                    onShowCreatePlaylistFlowChange = { showCreatePlaylistFlow = it },
+                                                                    bottomPadding = contentBottomPadding,
+                                                                    onNavigateToCollectionGrowth = { navController.navigate("collection_growth") },
+                                                                    onNavigateToCollectionHealth = { navController.navigate("collection_health") },
+                                                                    onNavigateToArcPrism = { navController.navigate("arc_prism") },
+                                                                    tintTransparency = tintTransparency,
+                                                                    noiseFactor = noiseFactor,
+                                                                    glowIntensity = glowIntensity,
+                                                                    onNavigateToSettings = { navController.navigate("settings") },
+                                                                    onNavigateToAlbumDetails = { albumId -> navController.navigate("album_details/${android.net.Uri.encode(albumId)}") },
+                                                                    onNavigateToPlaylistDetails = { playlistId -> navController.navigate("playlist_details/${android.net.Uri.encode(playlistId)}") },
+                                                                    onNavigateToArtistDetails = { artistId -> navController.navigate("artist_details/${android.net.Uri.encode(artistId)}") },
+                                                                    onNavigateToShare = { type, id -> navController.navigate("share?type=$type&id=$id") },
+                                                                    onNavigateToQueue = {}, // Queue is now in-screen inside now playing
+                                                                    onNavigateToEditMetadata = { trackId -> navController.navigate("edit_metadata/$trackId?readOnly=true") },
+                                                                    onNavigateToReceive = { navController.navigate("receive") },
+                                                                    hasActiveHeroOverlay = libraryHeroDetailsVisible,
+                                                                    hiddenHeroItemIds = homeHeroStack.hiddenItemIdsFor(null),
+                                                                    isHeroInteractive = homeHeroStack.isInteractiveFor(null),
+                                                                    onOpenHeroDetails = { selection -> homeHeroStack.open(selection, parentSessionId = null) },
+                                                                    viewModel = viewModel
+                                                                )
+                                                            }
+
+                                                            RenderHeroMorphStack(
+                                                                heroStack = homeHeroStack,
+                                                                isTopRoute = currentRoute == "home",
+                                                                isPlayerExpanded = isPlayerExpanded,
+                                                                navController = navController,
+                                                                viewModel = viewModel
+                                                            )
+                                                        }
+                                                    }
                         }
                                                 composable(
                                                     route = "collection_growth",
@@ -767,6 +902,46 @@ class MainActivity : ComponentActivity() {
                                     viewModel = viewModel
                                 )
                             }
+                        }
+                        composable(
+                            route = "arc_prism",
+                            enterTransition = { NavTransitions.PrismEnter },
+                            exitTransition = { NavTransitions.PrismExit },
+                            popEnterTransition = { NavTransitions.PrismPopEnter },
+                            popExitTransition = { NavTransitions.PrismPopExit }
+                        ) {
+                            val prismReport by viewModel.arcPrismReport.collectAsState()
+                            val prismContext = androidx.compose.ui.platform.LocalContext.current
+                            com.aeswox.arcmusic.prism.ArcPrismScreen(
+                                report = prismReport,
+                                onClose = { navController.popBackStack() },
+                                onPlayTrack = { track, queue ->
+                                    viewModel.setCurrentlyPlaying(track, queue)
+                                    viewModel.setMiniPlayerVisible(true)
+                                },
+                                onPauseMainPlayback = { viewModel.pause() },
+                                onSelectYear = { year -> viewModel.selectPrismYear(year) },
+                                onSaveUnskippablesPlaylist = { onDone ->
+                                    viewModel.saveUnskippablesPlaylist(prismReport) { saved ->
+                                        android.widget.Toast.makeText(
+                                            prismContext,
+                                            if (saved) "Saved Never Skipped ${prismReport.year} playlist" else "Could not save playlist",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                        onDone(saved)
+                                    }
+                                },
+                                onSavePlaylist = { onDone ->
+                                    viewModel.savePrismPlaylist(prismReport) { saved ->
+                                        android.widget.Toast.makeText(
+                                            prismContext,
+                                            if (saved) "Saved Arc Prism ${prismReport.year} playlist" else "Could not save playlist",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                        onDone(saved)
+                                    }
+                                }
+                            )
                         }
                         composable(
                             route = "collection_health",
@@ -960,11 +1135,55 @@ class MainActivity : ComponentActivity() {
                             popExitTransition = { NavTransitions.DetailPopExit }
                         ) { backStackEntry ->
                             val artistId = android.net.Uri.decode(backStackEntry.arguments?.getString("artistId") ?: return@composable)
-                            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                                ArtistAlbumsScreen(
-                                    artistId = artistId,
-                                    onNavigateBack = { navController.popBackStack() },
-                                    onNavigateToAlbum = { albumId -> navController.navigate("album_details/${android.net.Uri.encode(albumId)}") },
+                            val albumsHeroStack = rememberHeroMorphStackState()
+                            LaunchedEffect(albumsHeroStack.hasActiveSession) {
+                                routeHeroActive = albumsHeroStack.hasActiveSession
+                            }
+                            LaunchedEffect(immersiveModeOn) {
+                                if (!immersiveModeOn) {
+                                    albumsHeroStack.clearAll()
+                                }
+                            }
+                            DisposableEffect(Unit) {
+                                onDispose {
+                                    routeHeroActive = false
+                                }
+                            }
+                            val albumsBlurProgressState = animateFloatAsState(
+                                targetValue = if (albumsHeroStack.hasActiveSession) 1f else 0f,
+                                animationSpec = spring(
+                                    dampingRatio = 0.9f,
+                                    stiffness = 310f
+                                ),
+                                label = "artistAlbumsBackgroundBlur"
+                            )
+                            val maxAlbumsBlurRadiusPx = with(LocalDensity.current) { 12.dp.toPx() }
+                            val albumsBlurEffect = remember { CachedBlurEffect() }
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val radiusPx = maxAlbumsBlurRadiusPx * albumsBlurProgressState.value.coerceIn(0f, 1f)
+                                            renderEffect = albumsBlurEffect.get(radiusPx)
+                                        }
+                                        .padding(innerPadding)
+                                ) {
+                                    ArtistAlbumsScreen(
+                                        artistId = artistId,
+                                        onNavigateBack = { navController.popBackStack() },
+                                        onNavigateToAlbum = { albumId -> navController.navigate("album_details/${android.net.Uri.encode(albumId)}") },
+                                        viewModel = viewModel,
+                                        hiddenHeroItemIds = albumsHeroStack.hiddenItemIdsFor(null),
+                                        isHeroInteractive = albumsHeroStack.isInteractiveFor(null),
+                                        onOpenHeroDetails = { selection -> albumsHeroStack.open(selection, parentSessionId = null) }
+                                    )
+                                }
+                                RenderHeroMorphStack(
+                                    heroStack = albumsHeroStack,
+                                    isTopRoute = currentRoute.startsWith("artist_albums"),
+                                    isPlayerExpanded = isPlayerExpanded,
+                                    navController = navController,
                                     viewModel = viewModel
                                 )
                             }
@@ -981,7 +1200,11 @@ class MainActivity : ComponentActivity() {
                                 AlbumDetailsScreen(
                                     albumId = albumId,
                                     onNavigateBack = { navController.popBackStack() },
-                                    onNavigateToArtist = { aId -> navController.navigate("artist_details/${android.net.Uri.encode(aId)}") },
+                                    onNavigateToArtist = { aId ->
+                                        if (aId.isNotBlank()) {
+                                            navController.navigate("artist_details/${android.net.Uri.encode(aId)}")
+                                        }
+                                    },
                                     onNavigateToAlbum = { aId -> navController.navigate("album_details/${android.net.Uri.encode(aId)}") },
                                     onNavigateToShare = { type, id -> navController.navigate("share?type=$type&id=$id") },
                                     viewModel = viewModel
@@ -1111,7 +1334,7 @@ class MainActivity : ComponentActivity() {
                                     onAutoUpdateEnabledChange = { viewModel.setAutoUpdateEnabled(it) },
                                     onCheckForUpdates = {
                                         updateResult = com.aeswox.arcmusic.updater.UpdateResult.Checking
-                                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
+                                        lifecycleScope.launch {
                                             val result = updateManager.checkForUpdates()
                                             updateResult = result
                                         }
@@ -1228,7 +1451,8 @@ class MainActivity : ComponentActivity() {
                                     unplayedStroke = seekbarUnplayedStroke,
                                     onUnplayedStrokeChange = { viewModel.setSeekbarUnplayedStroke(it) },
                                     bloomDuration = seekbarBloomDuration,
-                                    onBloomDurationChange = { viewModel.setSeekbarBloomDuration(it) }
+                                    onBloomDurationChange = { viewModel.setSeekbarBloomDuration(it) },
+                                    onOpenArcPrism = { navController.navigate("arc_prism") }
                                 )
                             }
                         }
@@ -1366,8 +1590,11 @@ class MainActivity : ComponentActivity() {
                             
                             // We trigger a re-check of cache size when the screen opens
                             var currentCacheSizeMb by remember { mutableStateOf(0L) }
+                            val canvasScope = rememberCoroutineScope()
                             LaunchedEffect(Unit) {
-                                val bytes = viewModel.canvasCacheManager.getCacheSizeBytes()
+                                val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    viewModel.canvasCacheManager.getCacheSizeBytes()
+                                }
                                 currentCacheSizeMb = bytes / (1024 * 1024)
                             }
                             
@@ -1379,10 +1606,13 @@ class MainActivity : ComponentActivity() {
                                     onCacheLimitMbChange = { viewModel.setCanvasCacheLimitMb(it) },
                                     currentCacheSizeMb = currentCacheSizeMb,
                                     onClearCache = {
-                                        viewModel.canvasCacheManager.clearCache()
-                                        // Refresh cache size
-                                        val bytes = viewModel.canvasCacheManager.getCacheSizeBytes()
-                                        currentCacheSizeMb = bytes / (1024 * 1024)
+                                        canvasScope.launch {
+                                            val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                viewModel.canvasCacheManager.clearCache()
+                                                viewModel.canvasCacheManager.getCacheSizeBytes()
+                                            }
+                                            currentCacheSizeMb = bytes / (1024 * 1024)
+                                        }
                                     },
                                     onFetchCanvases = {
                                         val intent = android.content.Intent(this@MainActivity, com.aeswox.arcmusic.service.CanvasFetchService::class.java)
@@ -1397,45 +1627,33 @@ class MainActivity : ComponentActivity() {
                     com.aeswox.arcmusic.ui.components.GlobalProgressOverlay(currentRoute = currentRoute)
                                         } // Box (applyHazeAndBackdrop)
                                         
-                                        // ── Gradient scrim behind bottom chrome ──────────────────────────────
-                                        // Mirrors Rhythm's LocalNavigation approach: the scrim height is animated
-                                        // so it grows/shrinks as the nav bar and miniplayer come and go.
-                                        val miniPlayerVisible = isMiniPlayerVisible && currentlyPlaying != null
-                                        val miniPlayerH = 80.dp
-                                        val navBarH = 70.dp
-                                        val rawGradientHeight = when {
-                                            isNavBarVisible && miniPlayerVisible -> navBarH + 16.dp + miniPlayerH + 32.dp
-                                            isNavBarVisible -> navBarH + 32.dp
-                                            miniPlayerVisible -> miniPlayerH + 32.dp
-                                            else -> 0.dp
-                                        } + innerPadding.calculateBottomPadding()
-                                        val animGradientHeight by animateDpAsState(
-                                            targetValue = rawGradientHeight,
-                                            animationSpec = spring(
-                                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                                stiffness = Spring.StiffnessLow
-                                            ),
-                                            label = "bottomChromeGradientHeight"
-                                        )
-                                        val bottomChromeVisible = isNavBarVisible || miniPlayerVisible
-                                        val gradientAlpha by animateFloatAsState(
-                                            targetValue = if (bottomChromeVisible) 1f else 0f,
-                                            animationSpec = tween(durationMillis = 220),
-                                            label = "bottomChromeGradientAlpha"
-                                        )
-                                        BottomChromeGradient(
-                                            height = animGradientHeight,
-                                            alpha = gradientAlpha,
-                                            modifier = Modifier.align(Alignment.BottomCenter),
-                                            colorOverride = scrimColor
+                                        AnimatedBottomChromeScrim(
+                                            isNavBarVisible = isNavBarVisible,
+                                            miniPlayerVisible = isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism",
+                                            bottomInset = bottomInsetPadding,
+                                            scrimColorState = scrimColorState,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .zIndex(20f),
                                         )
 
-                                        // â”€â”€ Navigation bar (animated show/hide) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+                                        val navBarSlideDistancePx = with(LocalDensity.current) {
+                                            (96.dp + bottomInsetPadding).toPx()
+                                        }
+                                        // ── Navigation bar (animated show/hide) ──────────────────────────────
                                         // ENTER: slide up from below + fade with a medium-bouncy spring (satisfying pop).
                                         // EXIT:  slide down + fade with a no-bounce spring (snappy disappear).
                                         AnimatedVisibility(
-                                            visible = isNavBarVisible,
-                                            modifier = Modifier.align(Alignment.BottomCenter),
+                                            visible = baseNavBarVisible,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .zIndex(21f)
+                                                .offset {
+                                                    androidx.compose.ui.unit.IntOffset(
+                                                        0,
+                                                        (navBarSlideDistancePx * navBarHeroHideProgressState.value).roundToInt()
+                                                    )
+                                                },
                                             enter = slideInVertically(
                                                 initialOffsetY = { fullHeight -> fullHeight / 2 },
                                                 animationSpec = spring(
@@ -1469,6 +1687,7 @@ class MainActivity : ComponentActivity() {
                                                 com.aeswox.arcmusic.BottomNavigation(
                                                     currentTab = currentTab,
                                                     onTabSelected = { 
+                                                        homeHeroStack.topActiveSession?.let { hero -> homeHeroStack.beginDismiss(hero.sessionId) }
                                                         currentTab = it
                                                         if (it != 1) selectedGenre = null
                                                     },
@@ -1483,7 +1702,7 @@ class MainActivity : ComponentActivity() {
                                             visible = showWelcomeOverlay,
                                             enter = fadeIn(androidx.compose.animation.core.tween(1000)),
                                             exit = fadeOut(androidx.compose.animation.core.tween(2500)),
-                                            modifier = Modifier.fillMaxSize()
+                                            modifier = Modifier.fillMaxSize().zIndex(30f)
                                         ) {
                                             Box(
                                                 modifier = Modifier
@@ -1621,6 +1840,7 @@ fun MusicHomeScreen(
     bottomPadding: androidx.compose.ui.unit.Dp = 0.dp,
     onNavigateToCollectionGrowth: () -> Unit = {},
     onNavigateToCollectionHealth: () -> Unit = {},
+    onNavigateToArcPrism: () -> Unit = {},
     onNavigateToPlaylistDetails: (String) -> Unit = {},
     onNavigateToShare: (String, String) -> Unit = { _, _ -> },
     onNavigateToReceive: () -> Unit = {},
@@ -1633,6 +1853,10 @@ fun MusicHomeScreen(
     onNavigateToArtistDetails: (String) -> Unit = {},
     onNavigateToQueue: () -> Unit = {},
     onNavigateToEditMetadata: (String) -> Unit = {},
+    hasActiveHeroOverlay: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
     viewModel: MusicViewModel = hiltViewModel()
 ) {
     val hazeState = remember { HazeState() }
@@ -1671,7 +1895,7 @@ fun MusicHomeScreen(
     val permissionsState = rememberMultiplePermissionsState(permissions = permissionsList)
     
     androidx.activity.compose.BackHandler(
-        enabled = !isPlayerExpanded && (showCreatePlaylistFlow || isLibrarySelectionMode || selectedGenre != null || currentTab != 0)
+        enabled = !isPlayerExpanded && !hasActiveHeroOverlay && (showCreatePlaylistFlow || isLibrarySelectionMode || selectedGenre != null || currentTab != 0)
     ) {
         when {
             showCreatePlaylistFlow -> onShowCreatePlaylistFlowChange(false)
@@ -1802,6 +2026,7 @@ fun MusicHomeScreen(
                             LazyColumn(
                                 contentPadding = PaddingValues(top = 24.dp, bottom = dynamicBottomPadding + 24.dp),
                                 verticalArrangement = Arrangement.spacedBy(32.dp),
+                                userScrollEnabled = isHeroInteractive,
                                 modifier = Modifier.physicsBounceOverscroll()
                                     .fillMaxSize()
                             ) {
@@ -1817,6 +2042,10 @@ fun MusicHomeScreen(
                                         onPlayClick = onSongClick,
                                         onNavigateToAlbum = onNavigateToAlbumDetails,
                                         onNavigateToArtist = onNavigateToArtistDetails,
+                                        onNavigateToArcPrism = onNavigateToArcPrism,
+                                        hiddenHeroItemIds = hiddenHeroItemIds,
+                                        isHeroInteractive = isHeroInteractive,
+                                        onOpenHeroDetails = onOpenHeroDetails,
                                         modifier = Modifier.padding(horizontal = 24.dp)
                                     )
                                 }
@@ -1850,18 +2079,59 @@ fun MusicHomeScreen(
                                 onNavigateBack = { onGenreSelected(null) },
                                 onNavigateToAlbum = onNavigateToAlbumDetails,
                                 onNavigateToArtist = onNavigateToArtistDetails,
-                                onSongClick = onSongClick
+                                onSongClick = onSongClick,
+                                hiddenHeroItemIds = hiddenHeroItemIds,
+                                isHeroInteractive = isHeroInteractive,
+                                onOpenHeroDetails = onOpenHeroDetails
                             )
                         } else {
-                            SearchScreenContent(viewModel = viewModel, bottomPadding = dynamicBottomPadding, onNavigateToAlbumDetails = onNavigateToAlbumDetails, onNavigateToPlaylistDetails = onNavigateToPlaylistDetails, onNavigateToArtistDetails = onNavigateToArtistDetails, onGenreClick = { onGenreSelected(it) })
+                            SearchScreenContent(
+                                viewModel = viewModel,
+                                bottomPadding = dynamicBottomPadding,
+                                onNavigateToAlbumDetails = onNavigateToAlbumDetails,
+                                onNavigateToPlaylistDetails = onNavigateToPlaylistDetails,
+                                onNavigateToArtistDetails = onNavigateToArtistDetails,
+                                onGenreClick = { onGenreSelected(it) },
+                                hiddenHeroItemIds = hiddenHeroItemIds,
+                                isHeroInteractive = isHeroInteractive,
+                                onOpenHeroDetails = onOpenHeroDetails
+                            )
                         }
                     }
                     2 -> {
-                        LibraryScreenContent(bottomPadding = dynamicBottomPadding, onNavigateToAlbumDetails = onNavigateToAlbumDetails, onNavigateToPlaylistDetails = onNavigateToPlaylistDetails, onNavigateToArtistDetails = onNavigateToArtistDetails, onNavigateToShare = onNavigateToShare, onSelectionModeChange = { onLibrarySelectionModeChange(it) }, onCreatePlaylistClick = { onShowCreatePlaylistFlowChange(true) })
+                        LibraryScreenContent(
+                            bottomPadding = dynamicBottomPadding,
+                            onNavigateToAlbumDetails = onNavigateToAlbumDetails,
+                            onNavigateToPlaylistDetails = onNavigateToPlaylistDetails,
+                            onNavigateToArtistDetails = onNavigateToArtistDetails,
+                            onNavigateToShare = onNavigateToShare,
+                            onSelectionModeChange = { onLibrarySelectionModeChange(it) },
+                            onCreatePlaylistClick = { onShowCreatePlaylistFlowChange(true) },
+                            hiddenHeroItemIds = hiddenHeroItemIds,
+                            isHeroInteractive = isHeroInteractive,
+                            onOpenHeroDetails = onOpenHeroDetails
+                        )
                     }
                     3 -> {
                         val stats by viewModel.listeningStats.collectAsState()
-                        ListeningStatsScreenContent(stats = stats, onTimeRangeSelected = { viewModel.setTimeRange(it) }, bottomPadding = dynamicBottomPadding, onNavigateBack = { onTabSelected(0) }, onNavigateToArtist = onNavigateToArtistDetails)
+                        val prismReport by viewModel.arcPrismReport.collectAsState()
+                        val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+                        ListeningStatsScreenContent(
+                            stats = stats,
+                            onTimeRangeSelected = { viewModel.setTimeRange(it) },
+                            bottomPadding = dynamicBottomPadding,
+                            onNavigateBack = { onTabSelected(0) },
+                            onNavigateToArtist = onNavigateToArtistDetails,
+                            availablePrismYears = prismReport.availableYears,
+                            onOpenArcPrism = { year ->
+                                viewModel.selectPrismYear(year)
+                                onNavigateToArcPrism()
+                            },
+                            immersiveModeEnabled = immersiveMode,
+                            hiddenHeroItemIds = hiddenHeroItemIds,
+                            isHeroInteractive = isHeroInteractive,
+                            onOpenHeroDetails = onOpenHeroDetails
+                        )
                     }
                 }
         }
@@ -1916,19 +2186,125 @@ fun Header(modifier: Modifier = Modifier, title: String? = "Arc Music", fontSize
 }
 
 @Composable
+private fun HeroNowPlayingLyricOverlay(
+    viewModel: MusicViewModel,
+    syncedLines: List<com.aeswox.arcmusic.data.model.SyncedLine>,
+    isPlaying: Boolean,
+    active: Boolean,
+) {
+    val positionState = viewModel.currentPosition.collectAsStateWithLifecycle()
+    val clock = rememberArcLyricClock(
+        positionProvider = { positionState.value },
+        isPlaying = isPlaying,
+        active = active,
+    )
+    val activeLine by remember(syncedLines) {
+        derivedStateOf {
+            val pos = clock.longValue
+            syncedLines.firstOrNull { pos >= it.time && pos <= it.lineEndMs() }
+                ?: syncedLines.lastOrNull { pos >= it.time }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp)
+            .padding(bottom = 100.dp),
+        contentAlignment = Alignment.BottomStart
+    ) {
+        androidx.compose.animation.AnimatedContent(
+            targetState = activeLine,
+            transitionSpec = {
+                val slideDistance = 150
+                (androidx.compose.animation.fadeIn(animationSpec = androidx.compose.animation.core.tween(300)) +
+                    androidx.compose.animation.slideInVertically(
+                        animationSpec = androidx.compose.animation.core.spring(
+                            dampingRatio = 0.8f,
+                            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                        )
+                    ) { slideDistance })
+                    .togetherWith(
+                        androidx.compose.animation.fadeOut(animationSpec = androidx.compose.animation.core.tween(300)) +
+                        androidx.compose.animation.slideOutVertically(
+                            animationSpec = androidx.compose.animation.core.spring(
+                                dampingRatio = 0.8f,
+                                stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                            )
+                        ) { -slideDistance }
+                    ).using(
+                        androidx.compose.animation.SizeTransform(clip = false)
+                    )
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { line ->
+            if (line != null && line.line.isNotBlank()) {
+                androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
+                    val baseStyle = MaterialTheme.typography.headlineLarge.copy(
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                    )
+                    val (fittedFontSize, fittedLineHeight) = remember(line.line, constraints.maxWidth, baseStyle) {
+                        var currentFontSize = 24f
+                        var currentLineHeight = 36f
+                        var measuredLayout = textMeasurer.measure(
+                            text = androidx.compose.ui.text.AnnotatedString(line.line),
+                            style = baseStyle.copy(fontSize = currentFontSize.sp, lineHeight = currentLineHeight.sp),
+                            constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)
+                        )
+                        while (measuredLayout.lineCount > 3 && currentFontSize > 12f) {
+                            currentFontSize -= 2f
+                            currentLineHeight -= 3f
+                            measuredLayout = textMeasurer.measure(
+                                text = androidx.compose.ui.text.AnnotatedString(line.line),
+                                style = baseStyle.copy(fontSize = currentFontSize.sp, lineHeight = currentLineHeight.sp),
+                                constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)
+                            )
+                        }
+                        currentFontSize to currentLineHeight
+                    }
+
+                    ArcSweptLyricLine(
+                        line = line,
+                        clock = clock,
+                        style = baseStyle.copy(
+                            fontSize = fittedFontSize.sp,
+                            lineHeight = fittedLineHeight.sp
+                        ),
+                        dimAlpha = 0.45f,
+                        textColor = MaterialTheme.colorScheme.onSurface,
+                        feather = true,
+                        alignEnd = false,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun HeroSection(
     currentSong: Track?,
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
     onPlayClick: (Track, List<Track>?) -> Unit = { _, _ -> },
     onNavigateToAlbum: (String) -> Unit = {},
-    onNavigateToArtist: (String) -> Unit = {}
+    onNavigateToArtist: (String) -> Unit = {},
+    onNavigateToArcPrism: () -> Unit = {},
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
 ) {
     val viewModel: MusicViewModel = hiltViewModel()
     val playingStateEnabled by viewModel.heroCardPlayingStateEnabled.collectAsState()
     val includeArtistsAndAlbums by viewModel.heroCardIncludeArtistsAndAlbums.collectAsState()
-    
-    val currentPosition by viewModel.currentPosition.collectAsState()
+    val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val useHeroMorph = immersiveMode && onOpenHeroDetails != null
+    val heroCornerRadiusPx = with(LocalDensity.current) { 36.dp.toPx() }
+    val isOccluded by com.aeswox.arcmusic.ui.components.LocalAppOccludedByPlayer.current
+    val isForeground = rememberArcIsForeground()
+
     val lyricsData by viewModel.lyricsUiState.collectAsState()
     val rawSyncedLines = lyricsData?.synced ?: emptyList()
     val duration by viewModel.duration.collectAsState()
@@ -1951,54 +2327,68 @@ fun HeroSection(
         enriched.toList()
     }
     val isActuallyPlaying by viewModel.isPlaying.collectAsState()
-    val clock = rememberArcLyricClock(currentPosition, isActuallyPlaying)
 
     val showNowPlaying = playingStateEnabled && isPlaying && currentSong != null
 
-    var currentCycle by remember { mutableStateOf<List<HeroCardItem>>(emptyList()) }
+    val arcPrismReport by viewModel.arcPrismReport.collectAsState()
+    val isDecemberSeason = remember { viewModel.isPrismDecemberSeason() }
+
     var displayPicks by remember { mutableStateOf<List<HeroCardItem>>(emptyList()) }
     
     LaunchedEffect(includeArtistsAndAlbums) {
         val initial = viewModel.fetchHeroCardSnapshot(10)
-        currentCycle = initial
         displayPicks = initial
+    }
+
+    val prismHeroCard = remember(isDecemberSeason, arcPrismReport) {
+        if (isDecemberSeason && arcPrismReport.hasData) {
+            HeroCardItem.PrismItem(
+                year = arcPrismReport.year,
+                totalMinutes = arcPrismReport.totalMinutes,
+                topArtistName = arcPrismReport.topArtists.firstOrNull()?.name,
+                topArtworkUri = arcPrismReport.topTracks.firstOrNull()?.track?.artworkUri
+                    ?: arcPrismReport.topArtists.firstOrNull()?.photoUri
+            )
+        } else {
+            null
+        }
+    }
+    val effectivePicks = remember(displayPicks, prismHeroCard) {
+        if (prismHeroCard != null) listOf(prismHeroCard) + displayPicks else displayPicks
     }
     
     val pagerState = androidx.compose.foundation.pager.rememberPagerState(
-        pageCount = { displayPicks.size }
+        pageCount = { if (effectivePicks.isEmpty()) 0 else 10_000 }
     )
 
-    LaunchedEffect(includeArtistsAndAlbums) {
+    LaunchedEffect(includeArtistsAndAlbums, isOccluded, isForeground) {
+        if (isOccluded || !isForeground) return@LaunchedEffect
         while (true) {
             delay(45000)
             val nextBatch = viewModel.fetchHeroCardSnapshot(10)
             if (nextBatch.isNotEmpty()) {
-                currentCycle = nextBatch
-                val nextStartIdx = pagerState.currentPage + 1
-                displayPicks = displayPicks.take(nextStartIdx) + currentCycle
-            }
-        }
-    }
-    
-    LaunchedEffect(pagerState.currentPage) {
-        if (displayPicks.isNotEmpty() && currentCycle.isNotEmpty()) {
-            if (displayPicks.size - pagerState.currentPage <= 3) {
-                displayPicks = displayPicks + currentCycle
+                val currentVisible = displayPicks.getOrNull(pagerState.currentPage % displayPicks.size.coerceAtLeast(1))
+                displayPicks = if (currentVisible != null) {
+                    val slot = pagerState.currentPage % nextBatch.size
+                    nextBatch.toMutableList().apply { this[slot] = currentVisible }
+                } else {
+                    nextBatch
+                }
             }
         }
     }
 
-    if (displayPicks.isNotEmpty()) {
+    if (effectivePicks.isNotEmpty()) {
         val springSpec = androidx.compose.animation.core.spring<Float>(
             dampingRatio = 0.85f,
             stiffness = androidx.compose.animation.core.Spring.StiffnessLow
         )
 
-        LaunchedEffect(pagerState.settledPage, showNowPlaying) {
-            if (displayPicks.size > 1 && !showNowPlaying) {
+        LaunchedEffect(pagerState.settledPage, showNowPlaying, isOccluded, isForeground, effectivePicks.size) {
+            if (effectivePicks.size > 1 && !showNowPlaying && !isOccluded && isForeground) {
                 delay(4500)
                 val nextPage = pagerState.currentPage + 1
-                if (nextPage < displayPicks.size) {
+                if (nextPage < 10_000) {
                     pagerState.animateScrollToPage(
                         page = nextPage,
                         animationSpec = springSpec
@@ -2018,7 +2408,7 @@ fun HeroSection(
         
         androidx.compose.foundation.pager.HorizontalPager(
             state = pagerState,
-            userScrollEnabled = !showNowPlaying,
+            userScrollEnabled = !showNowPlaying && isHeroInteractive,
             flingBehavior = androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
                 state = pagerState,
                 snapAnimationSpec = springSpec
@@ -2033,36 +2423,78 @@ fun HeroSection(
                 )
                 .clip(RoundedCornerShape(36.dp))
         ) { page ->
-            val isNowPlayingMode = showNowPlaying && page == pagerState.currentPage
-            val suggestedItem = if (isNowPlayingMode) HeroCardItem.TrackItem(currentSong!!) else displayPicks[page]
+            val activeTrack = currentSong
+            val isNowPlayingMode = playingStateEnabled && isPlaying && activeTrack != null && page == pagerState.currentPage
+            val suggestedItem = if (isNowPlayingMode) HeroCardItem.TrackItem(activeTrack) else effectivePicks[page % effectivePicks.size]
             
             val artwork = when (suggestedItem) {
                 is HeroCardItem.TrackItem -> suggestedItem.track.artworkUri ?: suggestedItem.track.albumId?.let { "content://media/external/audio/albumart/$it" }
                 is HeroCardItem.AlbumItem -> suggestedItem.album.artworkUri
                 is HeroCardItem.ArtistItem -> suggestedItem.artist.photoUri
+                is HeroCardItem.PrismItem -> suggestedItem.topArtworkUri
             }
             
             val titleText = when (suggestedItem) {
                 is HeroCardItem.TrackItem -> suggestedItem.track.title
                 is HeroCardItem.AlbumItem -> suggestedItem.album.title
                 is HeroCardItem.ArtistItem -> suggestedItem.artist.name
+                is HeroCardItem.PrismItem -> "Your ${suggestedItem.year} in Sound"
             }
             
             val subtitleText = when (suggestedItem) {
                 is HeroCardItem.TrackItem -> suggestedItem.track.artist
                 is HeroCardItem.AlbumItem -> suggestedItem.album.artist
                 is HeroCardItem.ArtistItem -> "Artist"
+                is HeroCardItem.PrismItem -> {
+                    val hrs = suggestedItem.totalMinutes / 60L
+                    val timeLabel = if (hrs > 0) "${hrs}h listened" else "${suggestedItem.totalMinutes}m listened"
+                    if (!suggestedItem.topArtistName.isNullOrBlank()) "$timeLabel • Top: ${suggestedItem.topArtistName}" else timeLabel
+                }
             }
 
             val typeText = when (suggestedItem) {
                 is HeroCardItem.TrackItem -> "SONG"
                 is HeroCardItem.AlbumItem -> "ALBUM"
                 is HeroCardItem.ArtistItem -> "ARTIST"
+                is HeroCardItem.PrismItem -> "ARC PRISM"
             }
             
+            val heroTarget = when (suggestedItem) {
+                is HeroCardItem.AlbumItem -> LibraryHeroKind.Album to suggestedItem.album.title
+                is HeroCardItem.ArtistItem -> LibraryHeroKind.Artist to suggestedItem.artist.name
+                is HeroCardItem.PrismItem -> null
+                is HeroCardItem.TrackItem -> {
+                    val albumName = suggestedItem.track.album
+                    if (!albumName.isNullOrEmpty() && albumName != "Unknown Album") {
+                        LibraryHeroKind.Album to albumName
+                    } else {
+                        val artistName = suggestedItem.track.artist
+                        if (!artistName.isNullOrEmpty() && artistName != "Unknown Artist") {
+                            LibraryHeroKind.Artist to artistName
+                        } else null
+                    }
+                }
+            }
+            val heroId = heroTarget?.let { (kind, targetId) -> "home:hero:$page:${kind.name}:$targetId" }
+            if (useHeroMorph && !isNowPlayingMode && suggestedItem !is HeroCardItem.PrismItem) {
+                PreloadImmersivePalette(artwork)
+            }
+            var cardCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            var loadedPainter by remember(artwork) { mutableStateOf<androidx.compose.ui.graphics.painter.Painter?>(null) }
+            val isHeroCardHidden = heroId != null && heroId in hiddenHeroItemIds
+            val heroYear = when (suggestedItem) {
+                is HeroCardItem.TrackItem -> suggestedItem.track.year
+                is HeroCardItem.AlbumItem -> suggestedItem.album.year
+                else -> null
+            }
+            val heroBadgeRes = if (suggestedItem is HeroCardItem.TrackItem) {
+                suggestedItem.track.getQualityBadgeResId()
+            } else null
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .onGloballyPositioned { cardCoordinates = it }
                     .graphicsLayer {
                         val pageOffset = (pagerState.currentPage - page + pagerState.currentPageOffsetFraction)
                         val absOffset = kotlin.math.abs(pageOffset)
@@ -2070,23 +2502,54 @@ fun HeroSection(
                         val alphaAmt = 1f - (absOffset * 0.5f).coerceIn(0f, 1f)
                         scaleX = scale
                         scaleY = scale
-                        alpha = alphaAmt
+                        alpha = if (isHeroCardHidden) 0f else alphaAmt
                     }
                     .clip(RoundedCornerShape(36.dp))
-                    .jellyClick {
+                    .jellyClick(enabled = isHeroInteractive, showRipple = false) {
                         if (!isNowPlayingMode) {
                             com.aeswox.arcmusic.ui.haptics.AppHaptics.click()
-                            when (suggestedItem) {
-                                is HeroCardItem.AlbumItem -> onNavigateToAlbum(suggestedItem.album.title)
-                                is HeroCardItem.ArtistItem -> onNavigateToArtist(suggestedItem.artist.name)
-                                is HeroCardItem.TrackItem -> {
-                                    val albumName = suggestedItem.track.album
-                                    if (!albumName.isNullOrEmpty() && albumName != "Unknown Album") {
-                                        onNavigateToAlbum(albumName)
-                                    } else {
-                                        val artistName = suggestedItem.track.artist
-                                        if (!artistName.isNullOrEmpty() && artistName != "Unknown Artist") {
-                                            onNavigateToArtist(artistName)
+                            if (suggestedItem is HeroCardItem.PrismItem) {
+                                onNavigateToArcPrism()
+                            } else if (useHeroMorph && heroTarget != null && heroId != null) {
+                                val bounds = cardCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot() ?: Rect.Zero
+                                val visibleBounds = cardCoordinates?.takeIf { it.isAttached }?.clippedBoundsInRoot() ?: bounds
+                                onOpenHeroDetails?.invoke(
+                                    LibraryHeroSelection(
+                                        itemId = heroId,
+                                        kind = heroTarget.first,
+                                        targetId = heroTarget.second,
+                                        previewTitle = heroTarget.second,
+                                        previewArtworkUri = artwork,
+                                        sourceBounds = bounds,
+                                        sourceCornerRadiusPx = heroCornerRadiusPx,
+                                        sourceVisibleBounds = visibleBounds,
+                                        previewPainter = loadedPainter,
+                                        sourceChromeOverlay = {
+                                            HeroCardForegroundChrome(
+                                                titleText = titleText,
+                                                subtitleText = subtitleText,
+                                                typeText = typeText,
+                                                includeArtistsAndAlbums = includeArtistsAndAlbums,
+                                                year = heroYear,
+                                                qualityBadgeResId = heroBadgeRes
+                                            )
+                                        }
+                                    )
+                                )
+                            } else {
+                                when (suggestedItem) {
+                                    is HeroCardItem.AlbumItem -> onNavigateToAlbum(suggestedItem.album.title)
+                                    is HeroCardItem.ArtistItem -> onNavigateToArtist(suggestedItem.artist.name)
+                                    is HeroCardItem.PrismItem -> onNavigateToArcPrism()
+                                    is HeroCardItem.TrackItem -> {
+                                        val albumName = suggestedItem.track.album
+                                        if (!albumName.isNullOrEmpty() && albumName != "Unknown Album") {
+                                            onNavigateToAlbum(albumName)
+                                        } else {
+                                            val artistName = suggestedItem.track.artist
+                                            if (!artistName.isNullOrEmpty() && artistName != "Unknown Artist") {
+                                                onNavigateToArtist(artistName)
+                                            }
                                         }
                                     }
                                 }
@@ -2094,212 +2557,216 @@ fun HeroSection(
                         }
                     }
             ) {
-                if (suggestedItem is HeroCardItem.ArtistItem) {
-                    com.aeswox.arcmusic.ui.components.ArtistImage(
-                        model = artwork,
-                        contentDescription = titleText,
+                if (suggestedItem is HeroCardItem.PrismItem) {
+                    val opal = com.aeswox.arcmusic.prism.rememberOpalPalette()
+                    com.aeswox.arcmusic.prism.OpalAnimatedBackdrop(
+                        slideIndex = 0,
+                        active = !isOccluded && isForeground && !showNowPlaying,
                         modifier = Modifier.fillMaxSize()
                     )
-                } else {
-                    AsyncImage(
-                        model = artwork,
-                        contentDescription = titleText,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                val topAlpha by androidx.compose.animation.core.animateFloatAsState(
-                    targetValue = if (isNowPlayingMode) 0.4f else 0.0f,
-                    animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f)
-                )
-
-                val midAlpha by androidx.compose.animation.core.animateFloatAsState(
-                    targetValue = if (isNowPlayingMode) 0.8f else 0.0f,
-                    animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f)
-                )
-
-                val midStop by androidx.compose.animation.core.animateFloatAsState(
-                    targetValue = if (isNowPlayingMode) 0.6f else 0.35f,
-                    animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f)
-                )
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to MaterialTheme.colorScheme.surface.copy(alpha = topAlpha),
-                                midStop to MaterialTheme.colorScheme.surface.copy(alpha = midAlpha),
-                                1.0f to MaterialTheme.colorScheme.surface
-                            )
+                    if (!artwork.isNullOrBlank()) {
+                        AsyncImage(
+                            model = artwork,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(20.dp)
+                                .size(78.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .border(1.5.dp, opal.heroPillBorder, RoundedCornerShape(22.dp))
                         )
-                )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(20.dp)
+                            .clip(RoundedCornerShape(100.dp))
+                            .background(opal.heroPillBg)
+                            .border(1.dp, opal.heroPillBorder, RoundedCornerShape(100.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "ARC PRISM • ${suggestedItem.year}",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.2.sp
+                            ),
+                            color = opal.ink
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 18.dp)
+                    ) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.headlineLarge.copy(
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            ),
+                            color = opal.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = opal.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        AppPrimaryButton(
+                            text = "Open Prism",
+                            onClick = {
+                                com.aeswox.arcmusic.ui.haptics.AppHaptics.click()
+                                onNavigateToArcPrism()
+                            },
+                            containerColor = opal.heroButtonBg,
+                            contentColor = opal.heroButtonText,
+                            contentPadding = PaddingValues(horizontal = 36.dp, vertical = 11.dp)
+                        )
+                    }
+                } else {
+                    if (suggestedItem is HeroCardItem.ArtistItem) {
+                        com.aeswox.arcmusic.ui.components.ArtistImage(
+                            model = artwork,
+                            contentDescription = titleText,
+                            onPainterReady = { loadedPainter = it },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        AsyncImage(
+                            model = artwork,
+                            contentDescription = titleText,
+                            contentScale = ContentScale.Crop,
+                            onSuccess = {
+                                loadedPainter = it.painter
+                                HeroPainterCache.put(artwork, it.painter)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
 
-                if (isNowPlayingMode && syncedLines.isNotEmpty()) {
-                    val activeLine = syncedLines.firstOrNull { 
-                        currentPosition >= it.time && currentPosition <= it.lineEndMs() 
-                    } ?: syncedLines.lastOrNull { currentPosition >= it.time }
+                    val topAlpha by androidx.compose.animation.core.animateFloatAsState(
+                        targetValue = if (isNowPlayingMode) 0.4f else 0.0f,
+                        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f)
+                    )
 
-                    val clock = rememberArcLyricClock(currentPosition, isActuallyPlaying)
+                    val midAlpha by androidx.compose.animation.core.animateFloatAsState(
+                        targetValue = if (isNowPlayingMode) 0.8f else 0.0f,
+                        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f)
+                    )
+
+                    val midStop by androidx.compose.animation.core.animateFloatAsState(
+                        targetValue = if (isNowPlayingMode) 0.6f else 0.35f,
+                        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f)
+                    )
 
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 14.dp)
-                            .padding(bottom = 100.dp), // Anchored above the title column
-                        contentAlignment = Alignment.BottomStart
-                    ) {
-                        androidx.compose.animation.AnimatedContent(
-                            targetState = activeLine,
-                            transitionSpec = {
-                                val slideDistance = 150 // fixed pixel distance so they travel at exactly the same speed
-                                (androidx.compose.animation.fadeIn(animationSpec = androidx.compose.animation.core.tween(300)) +
-                                    androidx.compose.animation.slideInVertically(
-                                        animationSpec = androidx.compose.animation.core.spring(
-                                            dampingRatio = 0.8f,
-                                            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
-                                        )
-                                    ) { slideDistance })
-                                    .togetherWith(
-                                        androidx.compose.animation.fadeOut(animationSpec = androidx.compose.animation.core.tween(300)) +
-                                        androidx.compose.animation.slideOutVertically(
-                                            animationSpec = androidx.compose.animation.core.spring(
-                                                dampingRatio = 0.8f,
-                                                stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
-                                            )
-                                        ) { -slideDistance }
-                                    ).using(
-                                        androidx.compose.animation.SizeTransform(clip = false)
-                                    )
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { line ->
-                            if (line != null && line.line.isNotBlank()) {
-                                androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                                    val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
-                                    val baseStyle = MaterialTheme.typography.headlineLarge.copy(
-                                        fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
-                                    )
-                                    
-                                    var currentFontSize = 24f
-                                    var currentLineHeight = 36f
-                                    
-                                    var measuredLayout = textMeasurer.measure(
-                                        text = androidx.compose.ui.text.AnnotatedString(line.line),
-                                        style = baseStyle.copy(fontSize = currentFontSize.sp, lineHeight = currentLineHeight.sp),
-                                        constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)
-                                    )
-
-                                    while (measuredLayout.lineCount > 3 && currentFontSize > 12f) {
-                                        currentFontSize -= 2f
-                                        currentLineHeight -= 3f
-                                        measuredLayout = textMeasurer.measure(
-                                            text = androidx.compose.ui.text.AnnotatedString(line.line),
-                                            style = baseStyle.copy(fontSize = currentFontSize.sp, lineHeight = currentLineHeight.sp),
-                                            constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)
-                                        )
-                                    }
-
-                                    ArcSweptLyricLine(
-                                        line = line,
-                                        clock = clock,
-                                        style = baseStyle.copy(
-                                            fontSize = currentFontSize.sp,
-                                            lineHeight = currentLineHeight.sp
-                                        ),
-                                        dimAlpha = 0.45f,
-                                        textColor = MaterialTheme.colorScheme.onSurface,
-                                        feather = true,
-                                        alignEnd = false,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .fillMaxWidth()
-                        .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 12.dp)
-                        .animateContentSize(animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f))
-                ) {
-                    Text(
-                        text = titleText,
-                        style = MaterialTheme.typography.headlineLarge.copy(fontSize = 30.sp),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = subtitleText,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = !isNowPlayingMode,
-                        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
-                        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            AppPrimaryButton(
-                                text = "Play",
-                                onClick = { 
-                                    com.aeswox.arcmusic.ui.haptics.AppHaptics.click()
-                                    when (suggestedItem) {
-                                        is HeroCardItem.TrackItem -> onPlayClick(suggestedItem.track, displayPicks.mapNotNull { if (it is HeroCardItem.TrackItem) it.track else null })
-                                        is HeroCardItem.AlbumItem -> viewModel.playAlbum(suggestedItem.album.title)
-                                        is HeroCardItem.ArtistItem -> viewModel.playArtist(suggestedItem.artist.name)
-                                    }
-                                },
-                                containerColor = MaterialTheme.colorScheme.onSurface,
-                                contentColor = MaterialTheme.colorScheme.surface,
-                                contentPadding = PaddingValues(horizontal = 48.dp, vertical = 12.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to MaterialTheme.colorScheme.surface.copy(alpha = topAlpha),
+                                    midStop to MaterialTheme.colorScheme.surface.copy(alpha = midAlpha),
+                                    1.0f to MaterialTheme.colorScheme.surface
+                                )
                             )
-                            
-                            Spacer(modifier = Modifier.weight(1f))
-                            
-                            Column(horizontalAlignment = Alignment.End) {
-                                if (includeArtistsAndAlbums) {
-                                    Text(
-                                        text = typeText,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                                        modifier = Modifier.padding(bottom = 2.dp)
-                                    )
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val year = when (suggestedItem) {
-                                        is HeroCardItem.TrackItem -> suggestedItem.track.year
-                                        is HeroCardItem.AlbumItem -> suggestedItem.album.year
-                                        else -> null
-                                    }
-                                    
-                                    if (year != null && year > 0) {
+                    )
+
+                    if (isNowPlayingMode && syncedLines.isNotEmpty()) {
+                        HeroNowPlayingLyricOverlay(
+                            viewModel = viewModel,
+                            syncedLines = syncedLines,
+                            isPlaying = isActuallyPlaying,
+                            active = !isOccluded && isForeground,
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 12.dp)
+                            .animateContentSize(animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = 50f))
+                    ) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.headlineLarge.copy(fontSize = 30.sp),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !isNowPlayingMode,
+                            enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                            exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                AppPrimaryButton(
+                                    text = "Play",
+                                    onClick = { 
+                                        com.aeswox.arcmusic.ui.haptics.AppHaptics.click()
+                                        when (suggestedItem) {
+                                            is HeroCardItem.TrackItem -> onPlayClick(suggestedItem.track, displayPicks.mapNotNull { if (it is HeroCardItem.TrackItem) it.track else null })
+                                            is HeroCardItem.AlbumItem -> viewModel.playAlbum(suggestedItem.album.title)
+                                            is HeroCardItem.ArtistItem -> viewModel.playArtist(suggestedItem.artist.name)
+                                            is HeroCardItem.PrismItem -> onNavigateToArcPrism()
+                                        }
+                                    },
+                                    containerColor = MaterialTheme.colorScheme.onSurface,
+                                    contentColor = MaterialTheme.colorScheme.surface,
+                                    contentPadding = PaddingValues(horizontal = 48.dp, vertical = 12.dp)
+                                )
+                                
+                                Spacer(modifier = Modifier.weight(1f))
+                                
+                                Column(horizontalAlignment = Alignment.End) {
+                                    if (includeArtistsAndAlbums) {
                                         Text(
-                                            text = year.toString(),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                            text = typeText,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                                            modifier = Modifier.padding(bottom = 2.dp)
                                         )
                                     }
-                                    
-                                    if (suggestedItem is HeroCardItem.TrackItem) {
-                                        val badgeRes = suggestedItem.track.getQualityBadgeResId()
-                                        if (badgeRes != null) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        val year = when (suggestedItem) {
+                                            is HeroCardItem.TrackItem -> suggestedItem.track.year
+                                            is HeroCardItem.AlbumItem -> suggestedItem.album.year
+                                            else -> null
+                                        }
+                                        
+                                        if (year != null && year > 0) {
+                                            Text(
+                                                text = year.toString(),
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                            )
+                                        }
+                                        
+                                        if (heroBadgeRes != null) {
                                             Spacer(modifier = Modifier.width(12.dp))
                                             Icon(
-                                                painter = androidx.compose.ui.res.painterResource(id = badgeRes),
+                                                painter = androidx.compose.ui.res.painterResource(id = heroBadgeRes),
                                                 contentDescription = "Quality",
                                                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
                                                 modifier = Modifier.size(24.dp)
@@ -2316,6 +2783,100 @@ fun HeroSection(
     }
 }
 
+@Composable
+private fun HeroCardForegroundChrome(
+    titleText: String,
+    subtitleText: String,
+    typeText: String,
+    includeArtistsAndAlbums: Boolean,
+    year: Int?,
+    qualityBadgeResId: Int?,
+    topAlpha: Float = 0f,
+    midAlpha: Float = 0f,
+    midStop: Float = 0.35f,
+    showActionRow: Boolean = true,
+    onPlayClick: () -> Unit = {}
+) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to MaterialTheme.colorScheme.surface.copy(alpha = topAlpha),
+                        midStop to MaterialTheme.colorScheme.surface.copy(alpha = midAlpha),
+                        1.0f to MaterialTheme.colorScheme.surface
+                    )
+                )
+        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 12.dp)
+        ) {
+            Text(
+                text = titleText,
+                style = MaterialTheme.typography.headlineLarge.copy(fontSize = 30.sp),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = subtitleText,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            if (showActionRow) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AppPrimaryButton(
+                        text = "Play",
+                        onClick = onPlayClick,
+                        containerColor = MaterialTheme.colorScheme.onSurface,
+                        contentColor = MaterialTheme.colorScheme.surface,
+                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 12.dp)
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    Column(horizontalAlignment = Alignment.End) {
+                        if (includeArtistsAndAlbums) {
+                            Text(
+                                text = typeText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(bottom = 2.dp)
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (year != null && year > 0) {
+                                Text(
+                                    text = year.toString(),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                )
+                            }
+                            if (qualityBadgeResId != null) {
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Icon(
+                                    painter = androidx.compose.ui.res.painterResource(id = qualityBadgeResId),
+                                    contentDescription = "Quality",
+                                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun HorizontalArtworkListSection(title: String, songs: List<Track>, onSongClick: (Track, List<Track>?) -> Unit = { _, _ -> }, modifier: Modifier = Modifier) {
@@ -2525,7 +3086,10 @@ fun RecommendedDownloadItem(card: GrowthCard, viewModel: MusicViewModel) {
             .fillMaxWidth()
             .jellyClick { 
                 val encodedQuery = java.net.URLEncoder.encode("$title $artist", "UTF-8")
-                uriHandler.openUri("https://music.youtube.com/search?q=$encodedQuery")
+                try {
+                    uriHandler.openUri("https://music.youtube.com/search?q=$encodedQuery")
+                } catch (_: Exception) {
+                }
             }
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -2750,7 +3314,20 @@ fun ListeningStatsSection(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SearchScreenContent(viewModel: MusicViewModel, modifier: Modifier = Modifier, bottomPadding: androidx.compose.ui.unit.Dp, onNavigateToAlbumDetails: (String) -> Unit = {}, onNavigateToPlaylistDetails: (String) -> Unit = {}, onNavigateToArtistDetails: (String) -> Unit = {}, onGenreClick: (String) -> Unit = {}) {
+fun SearchScreenContent(
+    viewModel: MusicViewModel,
+    modifier: Modifier = Modifier,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    onNavigateToAlbumDetails: (String) -> Unit = {},
+    onNavigateToPlaylistDetails: (String) -> Unit = {},
+    onNavigateToArtistDetails: (String) -> Unit = {},
+    onGenreClick: (String) -> Unit = {},
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
+) {
+    val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val useHeroMorph = immersiveMode && onOpenHeroDetails != null
     val searchQuery by viewModel.searchQuery.collectAsState()
     val searchResults by viewModel.searchResults.collectAsState()
     val genreCounts by viewModel.genreCounts.collectAsState()
@@ -2779,6 +3356,7 @@ fun SearchScreenContent(viewModel: MusicViewModel, modifier: Modifier = Modifier
     LazyColumn(
         contentPadding = PaddingValues(top = 24.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(32.dp),
+        userScrollEnabled = isHeroInteractive,
         modifier = modifier.physicsBounceOverscroll().fillMaxSize()
     ) {
         item {
@@ -2929,13 +3507,43 @@ fun SearchScreenContent(viewModel: MusicViewModel, modifier: Modifier = Modifier
                     }
                 }
                 if (showAlbums) {
-                    item { AlbumsResultSection(albums = data.albums, modifier = Modifier.padding(horizontal = 24.dp), onNavigateToAlbumDetails = onNavigateToAlbumDetails) }
+                    item {
+                        AlbumsResultSection(
+                            albums = data.albums,
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                            onNavigateToAlbumDetails = onNavigateToAlbumDetails,
+                            useHeroMorph = useHeroMorph,
+                            hiddenHeroItemIds = hiddenHeroItemIds,
+                            isHeroInteractive = isHeroInteractive,
+                            onOpenHeroDetails = onOpenHeroDetails
+                        )
+                    }
                 }
                 if (showArtists) {
-                    item { ArtistsResultSection(artists = data.artists, modifier = Modifier.padding(horizontal = 24.dp), onNavigateToArtistDetails = onNavigateToArtistDetails) }
+                    item {
+                        ArtistsResultSection(
+                            artists = data.artists,
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                            onNavigateToArtistDetails = onNavigateToArtistDetails,
+                            useHeroMorph = useHeroMorph,
+                            hiddenHeroItemIds = hiddenHeroItemIds,
+                            isHeroInteractive = isHeroInteractive,
+                            onOpenHeroDetails = onOpenHeroDetails
+                        )
+                    }
                 }
                 if (showPlaylists) {
-                    item { PlaylistsResultSection(playlists = data.playlists, modifier = Modifier.padding(horizontal = 24.dp), onNavigateToPlaylistDetails = onNavigateToPlaylistDetails) }
+                    item {
+                        PlaylistsResultSection(
+                            playlists = data.playlists,
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                            onNavigateToPlaylistDetails = onNavigateToPlaylistDetails,
+                            useHeroMorph = useHeroMorph,
+                            hiddenHeroItemIds = hiddenHeroItemIds,
+                            isHeroInteractive = isHeroInteractive,
+                            onOpenHeroDetails = onOpenHeroDetails
+                        )
+                    }
                 }
             }
         }
@@ -3221,35 +3829,37 @@ fun RecentSearchesSection(
                 )
             } else {
                 recentSearches.forEach { search ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pointerInput(Unit) {
-                                detectTapGestures(
-                                    onLongPress = { onClearItem(search.query) },
-                                    onTap = { onItemClick(search.query) }
-                                )
-                            }
-                            .padding(vertical = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Search,
-                            contentDescription = "Search",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Text(
-                            text = search.query,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    androidx.compose.runtime.key(search.query) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pointerInput(search.query) {
+                                    detectTapGestures(
+                                        onLongPress = { onClearItem(search.query) },
+                                        onTap = { onItemClick(search.query) }
+                                    )
+                                }
+                                .padding(vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Search,
+                                contentDescription = "Search",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.width(16.dp))
+                            Text(
+                                text = search.query,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -3678,20 +4288,54 @@ fun SongResultItem(title: String, artist: String, duration: String, imageUrl: An
 }
 
 @Composable
-fun AlbumsResultSection(albums: List<com.aeswox.arcmusic.db.entities.Album>, modifier: Modifier = Modifier, onNavigateToAlbumDetails: (String) -> Unit = {}) {
+fun AlbumsResultSection(
+    albums: List<com.aeswox.arcmusic.db.entities.Album>,
+    modifier: Modifier = Modifier,
+    onNavigateToAlbumDetails: (String) -> Unit = {},
+    useHeroMorph: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
+) {
     Column(modifier = modifier) {
         SectionHeader(title = "Albums")
         Spacer(modifier = Modifier.height(16.dp))
         LazyRow(
-modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
-
+            modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
+            userScrollEnabled = isHeroInteractive,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             items(albums) { album ->
                 val fallbackImage = R.drawable.ic_default_artwork
-                val yearStr = if (album.year != null && album.year > 0) "${album.year} â€¢ " else ""
+                val yearStr = if (album.year != null && album.year > 0) "${album.year} • " else ""
                 val subtitle = "$yearStr${album.trackCount} songs"
-                AlbumResultItem(album.title, subtitle, album.artworkUri ?: fallbackImage, onClick = { onNavigateToAlbumDetails(album.title) })
+                val heroId = "search:album:${album.id}"
+                if (useHeroMorph) PreloadImmersivePalette(album.artworkUri)
+                AlbumResultItem(
+                    title = album.title,
+                    year = subtitle,
+                    imageUrl = album.artworkUri ?: fallbackImage,
+                    onClick = { onNavigateToAlbumDetails(album.title) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Album,
+                                    targetId = album.title,
+                                    previewTitle = album.title,
+                                    previewArtworkUri = album.artworkUri,
+                                    previewFallbackResId = if (album.artworkUri == null) fallbackImage else null,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds
+                                )
+                            )
+                        }
+                    } else null
+                )
             }
         }
     }
@@ -3699,15 +4343,51 @@ modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-fun AlbumResultItem(title: String, year: String, imageUrl: Any?, modifier: Modifier = Modifier.width(140.dp), isSelectionMode: Boolean = false, isSelected: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit = {}, immersive: Boolean = false) {
+fun AlbumResultItem(
+    title: String,
+    year: String,
+    imageUrl: Any?,
+    modifier: Modifier = Modifier.width(140.dp),
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit = {},
+    immersive: Boolean = false,
+    isHeroHidden: Boolean = false,
+    interactionEnabled: Boolean = true,
+    onHeroClick: ((Rect, Rect, Float) -> Unit)? = null
+) {
+    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val cornerRadiusPx = with(LocalDensity.current) { 24.dp.toPx() }
     Column(
-        modifier = modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        modifier = modifier.combinedClickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            enabled = interactionEnabled,
+            onClick = {
+                if (onHeroClick != null) {
+                    val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot() ?: Rect.Zero
+                    val visibleBounds = artworkCoordinates?.takeIf { it.isAttached }?.clippedBoundsInRoot() ?: bounds
+                    onHeroClick(bounds, visibleBounds, cornerRadiusPx)
+                } else {
+                    onClick()
+                }
+            },
+            onLongClick = onLongClick
+        )
     ) {
-        Box(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .onGloballyPositioned { artworkCoordinates = it }
+                .graphicsLayer { alpha = if (isHeroHidden) 0f else 1f }
+        ) {
             AsyncImage(
                 model = imageUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                onSuccess = { HeroPainterCache.put(imageUrl, it.painter) },
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(RoundedCornerShape(24.dp))
@@ -3751,18 +4431,52 @@ fun AlbumResultItem(title: String, year: String, imageUrl: Any?, modifier: Modif
 }
 
 @Composable
-fun ArtistsResultSection(artists: List<com.aeswox.arcmusic.db.entities.Artist>, modifier: Modifier = Modifier, onNavigateToArtistDetails: (String) -> Unit = {}) {
+fun ArtistsResultSection(
+    artists: List<com.aeswox.arcmusic.db.entities.Artist>,
+    modifier: Modifier = Modifier,
+    onNavigateToArtistDetails: (String) -> Unit = {},
+    useHeroMorph: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
+) {
     Column(modifier = modifier) {
         SectionHeader(title = "Artists")
         Spacer(modifier = Modifier.height(16.dp))
         LazyRow(
-modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
-
+            modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
+            userScrollEnabled = isHeroInteractive,
             horizontalArrangement = Arrangement.spacedBy(24.dp)
         ) {
             items(artists) { artist ->
                 val fallbackImage = R.drawable.ic_default_artwork
-                ArtistResultItem(artist.name, artist.photoUri ?: fallbackImage, artist.isFavorite, onClick = { onNavigateToArtistDetails(artist.name) })
+                val heroId = "search:artist:${artist.id}"
+                if (useHeroMorph) PreloadImmersivePalette(artist.photoUri)
+                ArtistResultItem(
+                    name = artist.name,
+                    imageUrl = artist.photoUri ?: fallbackImage,
+                    isVerified = artist.isFavorite,
+                    onClick = { onNavigateToArtistDetails(artist.name) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Artist,
+                                    targetId = artist.name,
+                                    previewTitle = artist.name,
+                                    previewArtworkUri = artist.photoUri,
+                                    previewFallbackResId = if (artist.photoUri == null) fallbackImage else null,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds
+                                )
+                            )
+                        }
+                    } else null
+                )
             }
         }
     }
@@ -3770,12 +4484,44 @@ modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-fun ArtistResultItem(name: String, imageUrl: Any?, isVerified: Boolean = false, modifier: Modifier = Modifier.width(100.dp), isSelectionMode: Boolean = false, isSelected: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit = {}) {
+fun ArtistResultItem(
+    name: String,
+    imageUrl: Any?,
+    isVerified: Boolean = false,
+    modifier: Modifier = Modifier.width(100.dp),
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit = {},
+    isHeroHidden: Boolean = false,
+    interactionEnabled: Boolean = true,
+    onHeroClick: ((Rect, Rect, Float) -> Unit)? = null
+) {
+    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        modifier = modifier.combinedClickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            enabled = interactionEnabled,
+            onClick = {
+                if (onHeroClick != null) {
+                    val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot() ?: Rect.Zero
+                    val visibleBounds = artworkCoordinates?.takeIf { it.isAttached }?.clippedBoundsInRoot() ?: bounds
+                    onHeroClick(bounds, visibleBounds, bounds.width / 2f)
+                } else {
+                    onClick()
+                }
+            },
+            onLongClick = onLongClick
+        )
     ) {
-        Box(modifier = Modifier.size(100.dp)) {
+        Box(
+            modifier = Modifier
+                .size(100.dp)
+                .onGloballyPositioned { artworkCoordinates = it }
+                .graphicsLayer { alpha = if (isHeroHidden) 0f else 1f }
+        ) {
             com.aeswox.arcmusic.ui.components.ArtistImage(
                 model = imageUrl,
                 contentDescription = null,
@@ -3828,18 +4574,52 @@ fun ArtistResultItem(name: String, imageUrl: Any?, isVerified: Boolean = false, 
 }
 
 @Composable
-fun PlaylistsResultSection(playlists: List<com.aeswox.arcmusic.db.entities.Playlist>, modifier: Modifier = Modifier, onNavigateToPlaylistDetails: (String) -> Unit = {}) {
+fun PlaylistsResultSection(
+    playlists: List<com.aeswox.arcmusic.db.entities.Playlist>,
+    modifier: Modifier = Modifier,
+    onNavigateToPlaylistDetails: (String) -> Unit = {},
+    useHeroMorph: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
+) {
     Column(modifier = modifier) {
         SectionHeader(title = "Playlists")
         Spacer(modifier = Modifier.height(16.dp))
         LazyRow(
-modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
-
+            modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
+            userScrollEnabled = isHeroInteractive,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             items(playlists) { playlist ->
                 val fallbackImage = R.drawable.ic_default_artwork
-                PlaylistResultItem(title = playlist.name, subtitle = "Playlist", imageUrl = playlist.coverArtUri ?: fallbackImage, onClick = { onNavigateToPlaylistDetails(playlist.name) })
+                val heroId = "search:playlist:${playlist.id}"
+                if (useHeroMorph) PreloadImmersivePalette(playlist.coverArtUri)
+                PlaylistResultItem(
+                    title = playlist.name,
+                    subtitle = "Playlist",
+                    imageUrl = playlist.coverArtUri ?: fallbackImage,
+                    onClick = { onNavigateToPlaylistDetails(playlist.name) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Playlist,
+                                    targetId = playlist.name,
+                                    previewTitle = playlist.name,
+                                    previewArtworkUri = playlist.coverArtUri,
+                                    previewFallbackResId = if (playlist.coverArtUri == null) fallbackImage else null,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds
+                                )
+                            )
+                        }
+                    } else null
+                )
             }
         }
     }
@@ -3847,13 +4627,38 @@ modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-fun PlaylistResultItem(title: String, subtitle: String, imageUrl: Any?, modifier: Modifier = Modifier.width(280.dp), isSelectionMode: Boolean = false, isSelected: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit = {}) {
+fun PlaylistResultItem(
+    title: String,
+    subtitle: String,
+    imageUrl: Any?,
+    modifier: Modifier = Modifier.width(280.dp),
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit = {},
+    isHeroHidden: Boolean = false,
+    interactionEnabled: Boolean = true,
+    onHeroClick: ((Rect, Rect, Float) -> Unit)? = null
+) {
+    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val cornerRadiusPx = with(LocalDensity.current) { 16.dp.toPx() }
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(24.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .combinedClickable(
-                onClick = onClick,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = interactionEnabled,
+                onClick = {
+                    if (onHeroClick != null) {
+                        val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot() ?: Rect.Zero
+                        val visibleBounds = artworkCoordinates?.takeIf { it.isAttached }?.clippedBoundsInRoot() ?: bounds
+                        onHeroClick(bounds, visibleBounds, cornerRadiusPx)
+                    } else {
+                        onClick()
+                    }
+                },
                 onLongClick = onLongClick
             )
             .padding(12.dp),
@@ -3883,9 +4688,12 @@ fun PlaylistResultItem(title: String, subtitle: String, imageUrl: Any?, modifier
             model = imageUrl,
             contentDescription = null,
             contentScale = ContentScale.Crop,
+            onSuccess = { HeroPainterCache.put(imageUrl, it.painter) },
             modifier = Modifier
                 .size(64.dp)
                 .clip(RoundedCornerShape(16.dp))
+                .onGloballyPositioned { artworkCoordinates = it }
+                .graphicsLayer { alpha = if (isHeroHidden) 0f else 1f }
         )
         Spacer(modifier = Modifier.width(16.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -4075,6 +4883,140 @@ fun SearchSuggestionChip(label: String) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurface
         )
+    }
+}
+
+@Composable
+private fun AnimatedBottomChromeScrim(
+    isNavBarVisible: Boolean,
+    miniPlayerVisible: Boolean,
+    bottomInset: androidx.compose.ui.unit.Dp,
+    scrimColorState: androidx.compose.runtime.State<Color>,
+    modifier: Modifier = Modifier,
+) {
+    val miniPlayerH = 80.dp
+    val navBarH = 70.dp
+    val rawGradientHeight = when {
+        isNavBarVisible && miniPlayerVisible -> navBarH + 16.dp + miniPlayerH + 32.dp
+        isNavBarVisible -> navBarH + 32.dp
+        miniPlayerVisible -> miniPlayerH + 32.dp
+        else -> 0.dp
+    } + bottomInset
+    val animGradientHeight by animateDpAsState(
+        targetValue = rawGradientHeight,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessLow
+        ),
+        label = "bottomChromeGradientHeight"
+    )
+    val bottomChromeVisible = isNavBarVisible || miniPlayerVisible
+    val gradientAlpha by animateFloatAsState(
+        targetValue = if (bottomChromeVisible) 1f else 0f,
+        animationSpec = tween(durationMillis = 220),
+        label = "bottomChromeGradientAlpha"
+    )
+    BottomChromeGradient(
+        height = animGradientHeight,
+        alpha = gradientAlpha,
+        modifier = modifier,
+        colorOverride = scrimColorState.value
+    )
+}
+
+@Composable
+private fun RenderHeroMorphStack(
+    heroStack: HeroMorphStackState,
+    isTopRoute: Boolean,
+    isPlayerExpanded: Boolean,
+    navController: androidx.navigation.NavHostController,
+    viewModel: MusicViewModel,
+) {
+    val maxBackgroundBlurRadiusPx = with(LocalDensity.current) { 12.dp.toPx() }
+    heroStack.allSessions.forEach { session ->
+        key(session.sessionId) {
+            val selection = session.selection
+            val isBlurredByChild = !session.isClosing && heroStack.isActiveSessionBlurred(session.sessionId)
+            val layerBlurProgressState = animateFloatAsState(
+                targetValue = if (isBlurredByChild) 1f else 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.9f,
+                    stiffness = 310f
+                ),
+                label = "heroLayerBlur"
+            )
+            val layerBlurEffect = remember { CachedBlurEffect() }
+            val isTopActive = !session.isClosing && heroStack.topActiveSession?.sessionId == session.sessionId
+            FrostedHeroMorphOverlay(
+                session = session,
+                backHandlerEnabled = isTopActive && !isPlayerExpanded && isTopRoute,
+                onBeginDismiss = { heroStack.beginDismiss(session.sessionId) },
+                onReopenFromClosing = { heroStack.reopenClosing(session.sessionId) },
+                onFinishDismiss = { heroStack.finishDismiss(session.sessionId) },
+                modifier = Modifier.zIndex(heroStack.zIndexFor(session))
+            ) { morphScope ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val radiusPx = maxBackgroundBlurRadiusPx * layerBlurProgressState.value.coerceIn(0f, 1f)
+                            renderEffect = layerBlurEffect.get(radiusPx)
+                        }
+                ) {
+                    when (selection.kind) {
+                        LibraryHeroKind.Album -> AlbumDetailsScreen(
+                            albumId = selection.targetId,
+                            onNavigateBack = morphScope.onBeginDismiss,
+                            onNavigateToArtist = { aId -> navController.navigate("artist_details/${android.net.Uri.encode(aId)}") },
+                            onNavigateToAlbum = { aId -> navController.navigate("album_details/${android.net.Uri.encode(aId)}") },
+                            onNavigateToShare = { type, id -> navController.navigate("share?type=$type&id=$id") },
+                            viewModel = viewModel,
+                            heroMorphScope = morphScope,
+                            previewTitle = selection.previewTitle,
+                            previewArtworkUri = selection.previewArtworkUri,
+                            previewFallbackResId = selection.previewFallbackResId,
+                            previewPainter = selection.previewPainter,
+                            hiddenHeroItemIds = heroStack.hiddenItemIdsFor(session.sessionId),
+                            isHeroInteractive = isTopActive,
+                            onOpenHeroDetails = { childSelection ->
+                                heroStack.open(childSelection, parentSessionId = session.sessionId)
+                            }
+                        )
+                        LibraryHeroKind.Artist -> ArtistDetailsScreen(
+                            artistId = selection.targetId,
+                            onNavigateBack = morphScope.onBeginDismiss,
+                            onNavigateToAlbum = { albumId -> navController.navigate("album_details/${android.net.Uri.encode(albumId)}") },
+                            onNavigateToAllTracks = { aId -> navController.navigate("artist_tracks/${android.net.Uri.encode(aId)}") },
+                            onNavigateToAllAlbums = { aId -> navController.navigate("artist_albums/${android.net.Uri.encode(aId)}") },
+                            onNavigateToShare = { type, id -> navController.navigate("share?type=$type&id=$id") },
+                            viewModel = viewModel,
+                            heroMorphScope = morphScope,
+                            previewTitle = selection.previewTitle,
+                            previewArtworkUri = selection.previewArtworkUri,
+                            previewFallbackResId = selection.previewFallbackResId,
+                            previewPainter = selection.previewPainter,
+                            hiddenHeroItemIds = heroStack.hiddenItemIdsFor(session.sessionId),
+                            isHeroInteractive = isTopActive,
+                            onOpenHeroDetails = { childSelection ->
+                                heroStack.open(childSelection, parentSessionId = session.sessionId)
+                            }
+                        )
+                        LibraryHeroKind.Playlist -> PlaylistDetailsScreen(
+                            playlistId = selection.targetId,
+                            onNavigateBack = morphScope.onBeginDismiss,
+                            onNavigateToShare = { type, id -> navController.navigate("share?type=$type&id=$id") },
+                            viewModel = viewModel,
+                            heroMorphScope = morphScope,
+                            previewTitle = selection.previewTitle,
+                            previewArtworkUri = selection.previewArtworkUri,
+                            previewFallbackResId = selection.previewFallbackResId,
+                            previewPainter = selection.previewPainter,
+                            isHeroInteractive = isTopActive
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

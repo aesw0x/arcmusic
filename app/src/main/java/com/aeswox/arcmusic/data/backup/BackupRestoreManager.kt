@@ -2,6 +2,7 @@ package com.aeswox.arcmusic.data.backup
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
 import com.aeswox.arcmusic.BuildConfig
 import com.aeswox.arcmusic.data.SettingsRepository
 import com.aeswox.arcmusic.db.MusicDatabase
@@ -164,11 +165,26 @@ class BackupRestoreManager @Inject constructor(
 
     suspend fun parseBackup(uri: Uri): ArcMusicBackup? = withContext(Dispatchers.IO) {
         try {
+            val maxBytes = 50L * 1024L * 1024L
+            val declaredSize = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            if (declaredSize > maxBytes) {
+                throw IllegalArgumentException("Backup file exceeds 50 MB limit")
+            }
             context.contentResolver.openInputStream(uri)?.use { `is` ->
-                InputStreamReader(`is`).use { reader ->
-                    val json = reader.readText()
-                    return@withContext backupAdapter.fromJson(json)
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val read = `is`.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        throw IllegalArgumentException("Backup file exceeds 50 MB limit")
+                    }
+                    out.write(buf, 0, read)
                 }
+                val json = out.toString(Charsets.UTF_8.name())
+                return@withContext backupAdapter.fromJson(json)
             }
             null
         } catch (e: Exception) {
@@ -186,73 +202,72 @@ class BackupRestoreManager @Inject constructor(
         try {
             val backupDao = database.backupDao()
 
-            if (restorePlaylists && backup.playlists != null) {
-                // Simplified restore for playlists
-                val playlistDao = database.playlistDao()
-                for (plBackup in backup.playlists) {
-                    // Generate new ID to avoid conflicts, or use old ID if doing full replace
-                    val newPlaylistId = UUID.randomUUID().toString()
-                    val newPlaylist = Playlist(
-                        id = newPlaylistId,
-                        name = plBackup.name,
-                        dateCreated = plBackup.dateCreated,
-                        description = plBackup.description
-                    )
-                    playlistDao.insertPlaylist(newPlaylist)
+            database.withTransaction {
+                if (restorePlaylists && backup.playlists != null) {
+                    val playlistDao = database.playlistDao()
+                    for (plBackup in backup.playlists) {
+                        val newPlaylistId = UUID.randomUUID().toString()
+                        val newPlaylist = Playlist(
+                            id = newPlaylistId,
+                            name = plBackup.name,
+                            dateCreated = plBackup.dateCreated,
+                            description = plBackup.description
+                        )
+                        playlistDao.insertPlaylist(newPlaylist)
 
-                    val newTracks = mutableListOf<PlaylistTrack>()
-                    for (trackFp in plBackup.tracks) {
-                        // Reconciliation: Try to find local track by fingerprint
-                        var localTrackId = backupDao.findTrackExact(trackFp.title, trackFp.artist, trackFp.album ?: "", trackFp.durationMs)
-                        if (localTrackId == null) {
-                            localTrackId = backupDao.findTrackFuzzy("%${trackFp.title}%", "%${trackFp.artist}%")
+                        val newTracks = mutableListOf<PlaylistTrack>()
+                        for (trackFp in plBackup.tracks) {
+                            var localTrackId = backupDao.findTrackExact(trackFp.title, trackFp.artist, trackFp.album ?: "", trackFp.durationMs)
+                            if (localTrackId == null) {
+                                localTrackId = backupDao.findTrackFuzzy("%${trackFp.title}%", "%${trackFp.artist}%")
+                            }
+
+                            if (localTrackId != null) {
+                                newTracks.add(PlaylistTrack(
+                                    playlistId = newPlaylistId,
+                                    trackId = localTrackId,
+                                    position = trackFp.positionInPlaylist
+                                ))
+                            }
                         }
-                        
-                        if (localTrackId != null) {
-                            newTracks.add(PlaylistTrack(
-                                playlistId = newPlaylistId,
-                                trackId = localTrackId,
-                                position = trackFp.positionInPlaylist
-                            ))
+                        if (newTracks.isNotEmpty()) {
+                            playlistDao.insertPlaylistTracks(newTracks)
                         }
-                    }
-                    if (newTracks.isNotEmpty()) {
-                        playlistDao.insertPlaylistTracks(newTracks)
                     }
                 }
-            }
 
-            if (restoreHistory && backup.playHistory != null) {
-                val historyDao = database.playHistoryDao()
-                for (histBackup in backup.playHistory) {
-                    val fp = histBackup.fingerprint
-                    var localTrackId = backupDao.findTrackExact(fp.title, fp.artist, fp.album ?: "", fp.durationMs)
-                    if (localTrackId == null) {
-                        localTrackId = backupDao.findTrackFuzzy("%${fp.title}%", "%${fp.artist}%")
+                if (restoreHistory && backup.playHistory != null) {
+                    val historyDao = database.playHistoryDao()
+                    for (histBackup in backup.playHistory) {
+                        val fp = histBackup.fingerprint
+                        var localTrackId = backupDao.findTrackExact(fp.title, fp.artist, fp.album ?: "", fp.durationMs)
+                        if (localTrackId == null) {
+                            localTrackId = backupDao.findTrackFuzzy("%${fp.title}%", "%${fp.artist}%")
+                        }
+                        if (localTrackId != null) {
+                            historyDao.insertPlayHistory(
+                                PlayHistory(
+                                    trackId = localTrackId,
+                                    timestamp = histBackup.playedAt,
+                                    playedMs = histBackup.playDurationMs,
+                                    completed = histBackup.completed,
+                                    skipReason = histBackup.skipReason
+                                )
+                            )
+                        }
                     }
-                    if (localTrackId != null) {
-                        historyDao.insertPlayHistory(
-                            PlayHistory(
-                                trackId = localTrackId,
-                                timestamp = histBackup.playedAt,
-                                playedMs = histBackup.playDurationMs,
-                                completed = histBackup.completed,
-                                skipReason = histBackup.skipReason
+                }
+
+                if (restoreHistory && backup.searchHistory != null) {
+                    val searchDao = database.searchHistoryDao()
+                    for (search in backup.searchHistory) {
+                        searchDao.insertSearch(
+                            com.aeswox.arcmusic.db.entities.SearchHistory(
+                                query = search.query,
+                                timestamp = search.timestamp
                             )
                         )
                     }
-                }
-            }
-
-            if (restoreHistory && backup.searchHistory != null) {
-                val searchDao = database.searchHistoryDao()
-                for (search in backup.searchHistory) {
-                    searchDao.insertSearch(
-                        com.aeswox.arcmusic.db.entities.SearchHistory(
-                            query = search.query,
-                            timestamp = search.timestamp
-                        )
-                    )
                 }
             }
 

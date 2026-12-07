@@ -60,10 +60,13 @@ fun <T> ArcModalBottomSheet(
             isContentVisible = true
         } else {
             isContentVisible = false
-            if (sheetState.isVisible) {
-                sheetState.hide()
+            try {
+                if (sheetState.isVisible) {
+                    sheetState.hide()
+                }
+            } finally {
+                activeSheet = null
             }
-            activeSheet = null
         }
     }
 

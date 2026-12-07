@@ -11,12 +11,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
-import kotlinx.coroutines.runBlocking
 import com.aeswox.arcmusic.data.model.LyricsDisplayStyle
 import com.aeswox.arcmusic.data.model.NowPlayingStyle
 import com.aeswox.arcmusic.db.MusicRepository
@@ -91,6 +92,7 @@ data class ChartDataEntry(
 data class ListeningStatsData(
     val timeRange: TimeRange = TimeRange.WEEKLY,
     val totalMinutes: Long = 0L,
+    val lifetimeTotalMinutes: Long = 0L,
     val totalPlays: Int = 0,
     val weekOverWeekPct: Int? = null,
     val chartData: List<ChartDataEntry> = emptyList(),
@@ -229,7 +231,8 @@ class MusicViewModel @Inject constructor(
     private val canvasProvider: com.aeswox.arcmusic.network.AppleMusicCanvasProvider,
     val canvasCacheManager: com.aeswox.arcmusic.network.CanvasCacheManager,
     private val scanLogger: com.aeswox.arcmusic.data.ScanLogger,
-    private val usbDacOutputManager: com.aeswox.arcmusic.playback.UsbDacOutputManager
+    private val usbDacOutputManager: com.aeswox.arcmusic.playback.UsbDacOutputManager,
+    private val okHttpClient: OkHttpClient
 ) : ViewModel() {
 
     val randomPicks: StateFlow<List<Track>>
@@ -294,7 +297,7 @@ class MusicViewModel @Inject constructor(
     }
 
     val immersiveModeEnabled: StateFlow<Boolean> = settingsRepository.immersiveModeEnabled
-        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
     val hapticsEnabled: StateFlow<Boolean> = settingsRepository.hapticsEnabled
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
@@ -650,7 +653,9 @@ class MusicViewModel @Inject constructor(
 
     /** Clears the in-app ARC_SCAN_DIAG log file. */
     fun clearScanLog() {
-        scanLogger.clear()
+        viewModelScope.launch(Dispatchers.IO) {
+            scanLogger.clear()
+        }
     }
 
     /**
@@ -765,28 +770,34 @@ class MusicViewModel @Inject constructor(
     
     // Temporary EAC3 test
     private var testPlayer: androidx.media3.exoplayer.ExoPlayer? = null
-    fun testEac3Playback(context: android.content.Context) {
+    fun testEac3Playback(@Suppress("UNUSED_PARAMETER") callerContext: android.content.Context) {
         viewModelScope.launch {
             try {
                 // Find an EAC3 file in the database
                 val eac3Track = repository.getEac3Track()
-                    val testFilePath = eac3Track?.filePath ?: "/sdcard/Android/data/com.aeswox.arcmusic/files/sample.eac3"
-                    android.util.Log.d("EAC3_TEST", "Attempting playback on: $testFilePath")
-                    testPlayer?.release()
-                    testPlayer = androidx.media3.exoplayer.ExoPlayer.Builder(context).build().apply {
-                        setMediaItem(androidx.media3.common.MediaItem.fromUri(testFilePath))
-                        prepare()
-                        play()
-                        addListener(object : androidx.media3.common.Player.Listener {
-                            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                                android.util.Log.e("EAC3_TEST", "Player Error: ${error.message}", error)
-                            }
-                        })
-                    }
+                val testFilePath = eac3Track?.filePath ?: "/sdcard/Android/data/com.aeswox.arcmusic/files/sample.eac3"
+                android.util.Log.d("EAC3_TEST", "Attempting playback on: $testFilePath")
+                testPlayer?.release()
+                testPlayer = androidx.media3.exoplayer.ExoPlayer.Builder(context).build().apply {
+                    setMediaItem(androidx.media3.common.MediaItem.fromUri(testFilePath))
+                    prepare()
+                    play()
+                    addListener(object : androidx.media3.common.Player.Listener {
+                        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                            android.util.Log.e("EAC3_TEST", "Player Error: ${error.message}", error)
+                        }
+                    })
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
+    }
+
+    override fun onCleared() {
+        testPlayer?.release()
+        testPlayer = null
+        super.onCleared()
     }
     
     fun playAlbum(albumTitle: String) {
@@ -1013,84 +1024,86 @@ class MusicViewModel @Inject constructor(
     private suspend fun resolveAutoplay(skipAfterAppend: Boolean = false) {
         if (isResolvingAutoplay) return
         isResolvingAutoplay = true
+        try {
+            val currentQueueSize = musicPlayerConnection.getMediaItemCount()
 
-        val currentQueueSize = musicPlayerConnection.getMediaItemCount()
-
-        // Maintain max queue size (Sliding Window)
-        if (currentQueueSize >= MAX_AUTOPLAY_QUEUE_SIZE) {
-            musicPlayerConnection.removeQueueItem(0)
-        }
-
-        val alreadyInQueue = musicPlayerConnection.currentQueue.value
-            .map { it.mediaId }
-            .toSet()
-
-        val currentTrack = _currentlyPlaying.value
-        val currentGenre = currentTrack?.genre?.takeIf { it.isNotBlank() && it != "Unknown" }
-        val currentArtist = currentTrack?.artist?.takeIf { it.isNotBlank() && it != "Unknown" }
-
-        val tracks = runCatching { repository.getAllTracks().first() }.getOrNull() ?: emptyList()
-        val validTracks = tracks.filter { it.id !in alreadyInQueue && it.filePath.isNotEmpty() }
-
-        var candidate: Track? = null
-
-        // Tier 1: Same Genre, Different Artist (not recently played)
-        if (currentGenre != null) {
-            val tier1 = validTracks.filter {
-                it.genre == currentGenre &&
-                it.artist != currentArtist &&
-                !recentAutoplayArtists.contains(it.artist)
-            }
-            candidate = tier1.randomOrNull()
-        }
-
-        // Tier 2: Different Artist (not recently played)
-        if (candidate == null) {
-            val tier2 = validTracks.filter {
-                it.artist != currentArtist &&
-                !recentAutoplayArtists.contains(it.artist)
-            }
-            candidate = tier2.randomOrNull()
-        }
-
-        // Tier 3: Random Track
-        if (candidate == null) {
-            candidate = validTracks.randomOrNull()
-        }
-
-        if (candidate != null) {
-            val candidateArtist = candidate.artist ?: "Unknown"
-            recentAutoplayArtists.add(candidateArtist)
-            if (recentAutoplayArtists.size > 5) {
-                recentAutoplayArtists.removeAt(0)
+            // Maintain max queue size (Sliding Window)
+            if (currentQueueSize >= MAX_AUTOPLAY_QUEUE_SIZE) {
+                musicPlayerConnection.removeQueueItem(0)
             }
 
-            val mediaItem = androidx.media3.common.MediaItem.Builder()
-                .setUri(android.net.Uri.fromFile(java.io.File(candidate.filePath)))
-                .setMediaId(candidate.id)
-                .setMediaMetadata(
-                    androidx.media3.common.MediaMetadata.Builder()
-                        .setTitle(candidate.title)
-                        .setArtist(candidate.artist)
-                        .setArtworkUri(candidate.artworkUri?.let { android.net.Uri.parse(it) })
-                        .setExtras(android.os.Bundle().apply {
-                            putLong("durationMs", candidate.durationMs)
-                        })
-                        .build()
-                )
-                .build()
-            musicPlayerConnection.appendToQueue(mediaItem)
+            val alreadyInQueue = musicPlayerConnection.currentQueue.value
+                .map { it.mediaId }
+                .toSet()
 
-            if (skipAfterAppend) {
-                // Give ExoPlayer a moment to register the new item before seeking
-                kotlinx.coroutines.delay(200)
-                musicPlayerConnection.skipToNext()
-                musicPlayerConnection.play()
+            val currentTrack = _currentlyPlaying.value
+            val currentGenre = currentTrack?.genre?.takeIf { it.isNotBlank() && it != "Unknown" }
+            val currentArtist = currentTrack?.artist?.takeIf { it.isNotBlank() && it != "Unknown" }
+
+            val tracks = runCatching { repository.getAllTracks().first() }.getOrNull() ?: emptyList()
+            val validTracks = tracks.filter { it.id !in alreadyInQueue && it.filePath.isNotEmpty() }
+
+            var candidate: Track? = null
+
+            // Tier 1: Same Genre, Different Artist (not recently played)
+            if (currentGenre != null) {
+                val tier1 = validTracks.filter {
+                    it.genre == currentGenre &&
+                    it.artist != currentArtist &&
+                    !recentAutoplayArtists.contains(it.artist)
+                }
+                candidate = tier1.randomOrNull()
             }
-        }
 
-        kotlinx.coroutines.delay(500)
-        isResolvingAutoplay = false
+            // Tier 2: Different Artist (not recently played)
+            if (candidate == null) {
+                val tier2 = validTracks.filter {
+                    it.artist != currentArtist &&
+                    !recentAutoplayArtists.contains(it.artist)
+                }
+                candidate = tier2.randomOrNull()
+            }
+
+            // Tier 3: Random Track
+            if (candidate == null) {
+                candidate = validTracks.randomOrNull()
+            }
+
+            if (candidate != null) {
+                val candidateArtist = candidate.artist ?: "Unknown"
+                recentAutoplayArtists.add(candidateArtist)
+                if (recentAutoplayArtists.size > 5) {
+                    recentAutoplayArtists.removeAt(0)
+                }
+
+                val mediaItem = androidx.media3.common.MediaItem.Builder()
+                    .setUri(android.net.Uri.fromFile(java.io.File(candidate.filePath)))
+                    .setMediaId(candidate.id)
+                    .setMediaMetadata(
+                        androidx.media3.common.MediaMetadata.Builder()
+                            .setTitle(candidate.title)
+                            .setArtist(candidate.artist)
+                            .setArtworkUri(candidate.artworkUri?.let { android.net.Uri.parse(it) })
+                            .setExtras(android.os.Bundle().apply {
+                                putLong("durationMs", candidate.durationMs)
+                            })
+                            .build()
+                    )
+                    .build()
+                musicPlayerConnection.appendToQueue(mediaItem)
+
+                if (skipAfterAppend) {
+                    // Give ExoPlayer a moment to register the new item before seeking
+                    kotlinx.coroutines.delay(200)
+                    musicPlayerConnection.skipToNext()
+                    musicPlayerConnection.play()
+                }
+            }
+
+            kotlinx.coroutines.delay(500)
+        } finally {
+            isResolvingAutoplay = false
+        }
     }
 
     fun skipToPrevious() {
@@ -1259,9 +1272,11 @@ class MusicViewModel @Inject constructor(
                     return@launch
                 }
 
-                val cacheDir = java.io.File(context.cacheDir, "shared_m3u")
+                val cacheDir = java.io.File(this@MusicViewModel.context.cacheDir, "shared_m3u")
                 cacheDir.mkdirs()
-                val m3uFile = java.io.File(cacheDir, "${playlistName}.m3u")
+                val safeFileName = playlistName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "playlist" }
+                val m3uFile = java.io.File(cacheDir, "${safeFileName}.m3u")
+                require(m3uFile.canonicalPath.startsWith(cacheDir.canonicalPath + java.io.File.separator))
                 java.io.FileOutputStream(m3uFile).use { fos ->
                     val writer = java.io.OutputStreamWriter(fos)
                     writer.write("#EXTM3U\n")
@@ -1298,9 +1313,34 @@ class MusicViewModel @Inject constructor(
         }
     }
 
+    private fun decodeAndResizeBitmap(uri: android.net.Uri, maxDimension: Int = 1000): android.graphics.Bitmap? {
+        val boundsOpts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            android.graphics.BitmapFactory.decodeStream(stream, null, boundsOpts)
+        }
+        var sampleSize = 1
+        while (boundsOpts.outWidth / sampleSize > maxDimension * 2 || boundsOpts.outHeight / sampleSize > maxDimension * 2) {
+            sampleSize *= 2
+        }
+        val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+            android.graphics.BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+        if (bitmap.width <= maxDimension && bitmap.height <= maxDimension) return bitmap
+        val scale = minOf(maxDimension.toFloat() / bitmap.width, maxDimension.toFloat() / bitmap.height)
+        val scaled = android.graphics.Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1),
+            (bitmap.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
+        if (scaled !== bitmap) bitmap.recycle()
+        return scaled
+    }
+
     fun updatePlaylist(playlistName: String, newName: String, newDescription: String?, newCoverArtUri: String?, onComplete: () -> Unit) {
         viewModelScope.launch {
-            val playlist = repository.getPlaylistByName(playlistName) ?: return@launch
+            val playlist = repository.getRawPlaylistByName(playlistName) ?: return@launch
             var finalCoverArtUri = playlist.coverArtUri
 
             if (newCoverArtUri != null && newCoverArtUri.startsWith("content://")) {
@@ -1308,41 +1348,31 @@ class MusicViewModel @Inject constructor(
                     try {
                         val destinationFile = java.io.File(context.filesDir, "playlist_covers/${playlist.id}.jpg")
                         destinationFile.parentFile?.mkdirs()
-                        context.contentResolver.openInputStream(android.net.Uri.parse(newCoverArtUri))?.use { input ->
-                            val bitmap = android.graphics.BitmapFactory.decodeStream(input)
-                            if (bitmap != null) {
-                                val maxDimension = 1000
-                                val scaledBitmap = if (bitmap.width > maxDimension || bitmap.height > maxDimension) {
-                                    val scale = Math.min(maxDimension.toFloat() / bitmap.width, maxDimension.toFloat() / bitmap.height)
-                                    val newWidth = (bitmap.width * scale).toInt()
-                                    val newHeight = (bitmap.height * scale).toInt()
-                                    android.graphics.Bitmap.createScaledBitmap(bitmap, newWidth, newHeight, true)
-                                } else {
-                                    bitmap
-                                }
+                        val scaledBitmap = decodeAndResizeBitmap(android.net.Uri.parse(newCoverArtUri), 1000)
+                        if (scaledBitmap != null) {
+                            try {
                                 java.io.FileOutputStream(destinationFile).use { output ->
                                     scaledBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, output)
                                 }
-                                if (scaledBitmap != bitmap) {
-                                    scaledBitmap.recycle()
-                                }
-                                bitmap.recycle()
+                            } finally {
+                                scaledBitmap.recycle()
                             }
+                            finalCoverArtUri = "file://${destinationFile.absolutePath}"
                         }
-                        finalCoverArtUri = "file://${destinationFile.absolutePath}"
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
                 }
             } else if (newCoverArtUri == null && playlist.coverArtUri != null) {
-                // Delete old image
+                // Delete old custom cover file only if inside playlist_covers/
                 withContext(Dispatchers.IO) {
                     try {
                         val uriStr = playlist.coverArtUri
+                        val coversDirCanonical = java.io.File(context.filesDir, "playlist_covers").canonicalPath + java.io.File.separator
                         if (uriStr != null && uriStr.startsWith("file://")) {
                             val uri = java.net.URI(uriStr)
                             val file = java.io.File(uri)
-                            if (file.exists()) {
+                            if (file.canonicalPath.startsWith(coversDirCanonical) && file.exists()) {
                                 file.delete()
                             }
                         }
@@ -1366,50 +1396,129 @@ class MusicViewModel @Inject constructor(
         }
     }
 
+    fun savePrismPlaylist(
+        report: com.aeswox.arcmusic.prism.ArcPrismReport,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val trackIds = (report.topTracks + report.unskippableTracks)
+            .map { it.track.id }
+            .distinct()
+            .take(25)
+        if (trackIds.isEmpty()) {
+            onComplete(false)
+            return
+        }
+        val playlistName = "Arc Prism ${report.year}"
+        val coverArtUri = report.topTracks.firstOrNull { it.track.artworkUri != null }?.track?.artworkUri
+            ?: report.topAlbums.firstOrNull { it.artworkUri != null }?.artworkUri
+            ?: report.topArtists.firstOrNull { it.photoUri != null }?.photoUri
+        val description = "Your top songs & never-skipped favorites from ${report.year}"
+        viewModelScope.launch {
+            val saved = try {
+                val existing = repository.getPlaylistByName(playlistName)
+                if (existing != null) {
+                    repository.replacePlaylistTracks(existing.id, trackIds)
+                } else {
+                    repository.createPlaylist(
+                        name = playlistName,
+                        description = description,
+                        coverArtUri = coverArtUri,
+                        trackIds = trackIds
+                    )
+                }
+                true
+            } catch (e: Exception) {
+                android.util.Log.e("ArcPrism", "Failed saving Arc Prism playlist", e)
+                false
+            }
+            withContext(Dispatchers.Main) {
+                onComplete(saved)
+            }
+        }
+    }
+
+    fun saveUnskippablesPlaylist(
+        report: com.aeswox.arcmusic.prism.ArcPrismReport,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val trackIds = report.unskippableTracks.map { it.track.id }.distinct()
+        if (trackIds.isEmpty()) {
+            onComplete(false)
+            return
+        }
+        val playlistName = "Never Skipped ${report.year}"
+        val coverArtUri = report.unskippableTracks.firstOrNull { it.track.artworkUri != null }?.track?.artworkUri
+        val description = "Songs you never skipped in ${report.year}"
+        viewModelScope.launch {
+            val saved = try {
+                val existing = repository.getPlaylistByName(playlistName)
+                if (existing != null) {
+                    repository.replacePlaylistTracks(existing.id, trackIds)
+                } else {
+                    repository.createPlaylist(
+                        name = playlistName,
+                        description = description,
+                        coverArtUri = coverArtUri,
+                        trackIds = trackIds
+                    )
+                }
+                true
+            } catch (e: Exception) {
+                android.util.Log.e("ArcPrism", "Failed saving Never Skipped playlist", e)
+                false
+            }
+            withContext(Dispatchers.Main) {
+                onComplete(saved)
+            }
+        }
+    }
+
+    fun renamePlaylist(currentName: String, newName: String, onComplete: () -> Unit = {}) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch {
+            val playlist = repository.getRawPlaylistByName(currentName) ?: return@launch
+            if (playlist.name != trimmed) {
+                repository.updatePlaylist(playlist.copy(name = trimmed))
+            }
+            withContext(Dispatchers.Main) {
+                onComplete()
+            }
+        }
+    }
+
     fun createPlaylist(name: String, description: String?, coverArtUri: String?, trackIds: List<String>) {
         viewModelScope.launch {
+            val playlistId = java.util.UUID.randomUUID().toString()
             var finalCoverArtUri = coverArtUri
             if (coverArtUri != null && coverArtUri.startsWith("content://")) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val playlistId = java.util.UUID.randomUUID().toString()
                         val destinationFile = java.io.File(context.filesDir, "playlist_covers/${playlistId}.jpg")
                         destinationFile.parentFile?.mkdirs()
-                        context.contentResolver.openInputStream(android.net.Uri.parse(coverArtUri))?.use { input ->
-                            val bitmap = android.graphics.BitmapFactory.decodeStream(input)
-                            if (bitmap != null) {
-                                val maxDimension = 1000
-                                val scaledBitmap = if (bitmap.width > maxDimension || bitmap.height > maxDimension) {
-                                    val scale = Math.min(maxDimension.toFloat() / bitmap.width, maxDimension.toFloat() / bitmap.height)
-                                    val newWidth = (bitmap.width * scale).toInt()
-                                    val newHeight = (bitmap.height * scale).toInt()
-                                    android.graphics.Bitmap.createScaledBitmap(bitmap, newWidth, newHeight, true)
-                                } else {
-                                    bitmap
-                                }
+                        val scaledBitmap = decodeAndResizeBitmap(android.net.Uri.parse(coverArtUri), 1000)
+                        if (scaledBitmap != null) {
+                            try {
                                 java.io.FileOutputStream(destinationFile).use { output ->
                                     scaledBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, output)
                                 }
-                                if (scaledBitmap != bitmap) {
-                                    scaledBitmap.recycle()
-                                }
-                                bitmap.recycle()
-                            } else {
-                                // Fallback if decoding fails
-                                context.contentResolver.openInputStream(android.net.Uri.parse(coverArtUri))?.use { fallbackInput ->
-                                    java.io.FileOutputStream(destinationFile).use { output ->
-                                        fallbackInput.copyTo(output)
-                                    }
+                            } finally {
+                                scaledBitmap.recycle()
+                            }
+                        } else {
+                            context.contentResolver.openInputStream(android.net.Uri.parse(coverArtUri))?.use { fallbackInput ->
+                                java.io.FileOutputStream(destinationFile).use { output ->
+                                    fallbackInput.copyTo(output)
                                 }
                             }
                         }
-                        finalCoverArtUri = destinationFile.toURI().toString() // Room will save this string
+                        finalCoverArtUri = destinationFile.toURI().toString()
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
                 }
             }
-            repository.createPlaylist(name, description, finalCoverArtUri, trackIds)
+            repository.createPlaylist(name, description, finalCoverArtUri, trackIds, idOverride = playlistId)
         }
     }
 
@@ -1543,58 +1652,71 @@ class MusicViewModel @Inject constructor(
         }
     }
 
-    fun loadCollectionGrowth() {
-        if (_growthState.value is CollectionGrowthUiState.Loading) {
-            // Already loading or will load â€” avoid duplicate triggers
+    private var growthLoadJob: kotlinx.coroutines.Job? = null
+
+    private suspend fun fetchAndPublishCollectionGrowth(apiKey: String?) {
+        val data = repository.loadCollectionGrowthData(lastFmApiKey = apiKey)
+        if (!data.hasQualifyingArtists) {
+            _growthState.value = CollectionGrowthUiState.Empty
+            return
         }
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            _growthState.value = CollectionGrowthUiState.Loading
+        // Interleave card types so the feed feels varied
+        val allCards = mutableListOf<GrowthCard>()
+        val lists: List<List<GrowthCard>> = listOf(
+            data.newReleaseCards,
+            data.newSongCards,
+            data.completeCollectionCards,
+            data.missingTracksCards,
+            data.discoveryCards,
+            data.trendingCards
+        )
+        val maxLen = lists.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            for (list in lists) {
+                if (i < list.size) allCards.add(list[i])
+            }
+        }
+        _growthState.value = if (allCards.isEmpty()) {
+            CollectionGrowthUiState.Empty
+        } else {
+            CollectionGrowthUiState.Success(allCards)
+        }
+    }
+
+    fun loadCollectionGrowth() {
+        if (growthLoadJob?.isActive == true) {
+            return
+        }
+        growthLoadJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (_growthState.value !is CollectionGrowthUiState.Success) {
+                _growthState.value = CollectionGrowthUiState.Loading
+            }
             try {
                 val apiKey = settingsRepository.lastFmApiKey.first()
-                val data = repository.loadCollectionGrowthData(lastFmApiKey = apiKey)
-                if (!data.hasQualifyingArtists) {
-                    _growthState.value = CollectionGrowthUiState.Empty
-                    return@launch
-                }
-                // Interleave card types so the feed feels varied
-                val allCards = mutableListOf<GrowthCard>()
-                val lists: List<List<GrowthCard>> = listOf(
-                    data.newReleaseCards,
-                    data.newSongCards,
-                    data.completeCollectionCards,
-                    data.missingTracksCards,
-                    data.discoveryCards,
-                    data.trendingCards
-                )
-                val maxLen = lists.maxOfOrNull { it.size } ?: 0
-                for (i in 0 until maxLen) {
-                    for (list in lists) {
-                        if (i < list.size) allCards.add(list[i])
-                    }
-                }
-                _growthState.value = if (allCards.isEmpty()) {
-                    CollectionGrowthUiState.Empty
-                } else {
-                    CollectionGrowthUiState.Success(allCards)
-                }
+                fetchAndPublishCollectionGrowth(apiKey)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e("MusicViewModel", "loadCollectionGrowth failed", e)
-                _growthState.value = CollectionGrowthUiState.Empty
+                if (_growthState.value !is CollectionGrowthUiState.Success) {
+                    _growthState.value = CollectionGrowthUiState.Empty
+                }
             }
         }
     }
 
     fun forceRefreshCollectionGrowth() {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        growthLoadJob?.cancel()
+        growthLoadJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             _growthState.value = CollectionGrowthUiState.Loading
             try {
                 val apiKey = settingsRepository.lastFmApiKey.first()
-                
                 // Force a background sync for all qualifying artists
                 repository.forceRefreshCollectionGrowthData(apiKey)
-                
-                // Reload the newly synced data
-                loadCollectionGrowth()
+                // Reload the newly synced data directly
+                fetchAndPublishCollectionGrowth(apiKey)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e("MusicViewModel", "forceRefreshCollectionGrowth failed", e)
                 _growthState.value = CollectionGrowthUiState.Empty
@@ -1640,7 +1762,19 @@ class MusicViewModel @Inject constructor(
         _selectedTimeRange.value = range
     }
 
+    private val _selectedPrismYear = MutableStateFlow(java.util.Calendar.getInstance().get(java.util.Calendar.YEAR))
+    val selectedPrismYear: StateFlow<Int> = _selectedPrismYear.asStateFlow()
+
+    fun selectPrismYear(year: Int) {
+        _selectedPrismYear.value = year
+    }
+
     val listeningStats: StateFlow<ListeningStatsData>
+
+    val arcPrismReport: StateFlow<com.aeswox.arcmusic.prism.ArcPrismReport>
+
+    fun isPrismDecemberSeason(): Boolean =
+        com.aeswox.arcmusic.prism.PrismAnalyticsEngine.isDecemberSeason()
 
     init {
         loadCollectionGrowth()
@@ -1690,7 +1824,7 @@ class MusicViewModel @Inject constructor(
                 .entries
                 .map { GenreCount(it.key, it.value) }
                 .sortedByDescending { it.count }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
         recentSearches = repository.getRecentSearches(5)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -1722,10 +1856,30 @@ class MusicViewModel @Inject constructor(
             selectedTimeRange
         ) { history, tracks, artists, timeRange ->
             computeListeningStats(history, tracks, artists, timeRange)
-        }.stateIn(
+        }.flowOn(Dispatchers.Default).stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5000),
             ListeningStatsData()
+        )
+
+        arcPrismReport = combine(
+            repository.getFullPlayHistory(),
+            repository.getAllTracks(),
+            repository.getAllArtists(),
+            repository.getAllAlbums(),
+            selectedPrismYear
+        ) { history, tracks, artists, albums, prismYear ->
+            com.aeswox.arcmusic.prism.PrismAnalyticsEngine.computeReport(
+                history = history,
+                tracks = tracks,
+                artists = artists,
+                albums = albums,
+                year = prismYear
+            )
+        }.flowOn(Dispatchers.Default).stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            com.aeswox.arcmusic.prism.ArcPrismReport()
         )
 
         // --- Collection Health computation ---
@@ -1813,7 +1967,7 @@ class MusicViewModel @Inject constructor(
                     favoritedArtistsCount = favoritedArtists.size,
                     missingArtworkTracks = missingArtwork
                 )
-            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CollectionHealthState())
+            }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CollectionHealthState())
         
         // Background sync for discography gaps
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -1944,65 +2098,65 @@ class MusicViewModel @Inject constructor(
     val tintTransparency: StateFlow<Float> = settingsRepository.tintTransparency.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        runBlocking { settingsRepository.tintTransparency.first() }
+        0.4f
     )
     
     val noiseFactor: StateFlow<Float> = settingsRepository.noiseFactor.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        runBlocking { settingsRepository.noiseFactor.first() }
+        0.06f
     )
     
     val glowIntensity: StateFlow<Float> = settingsRepository.glowIntensity.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        runBlocking { settingsRepository.glowIntensity.first() }
+        0.38f
     )
     
     val physicsMass: StateFlow<Float> = settingsRepository.physicsMass.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        runBlocking { settingsRepository.physicsMass.first() }
+        0.2f
     )
     
     val physicsStiffness: StateFlow<Float> = settingsRepository.physicsStiffness.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        runBlocking { settingsRepository.physicsStiffness.first() }
+        100.0f
     )
     
     val physicsDampingRatio: StateFlow<Float> = settingsRepository.physicsDampingRatio.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        runBlocking { settingsRepository.physicsDampingRatio.first() }
+        0.25f
     )
     
     val physicsAmplitude: StateFlow<Float> = settingsRepository.physicsAmplitude.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
-        initialValue = runBlocking { settingsRepository.physicsAmplitude.first() }
+        initialValue = 1.0f
     )
     
     val physicsGravity: StateFlow<Float> = settingsRepository.physicsGravity.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
-        initialValue = runBlocking { settingsRepository.physicsGravity.first() }
+        initialValue = 9.81f
     )
 
-    val seekbarBaselineHeight: StateFlow<Float> = settingsRepository.seekbarBaselineHeight.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarBaselineHeight.first() })
-    val seekbarWaveMaxAmp: StateFlow<Float> = settingsRepository.seekbarWaveMaxAmp.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarWaveMaxAmp.first() })
-    val seekbarCycleLength: StateFlow<Float> = settingsRepository.seekbarCycleLength.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarCycleLength.first() })
-    val seekbarShadowOffset: StateFlow<Float> = settingsRepository.seekbarShadowOffset.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarShadowOffset.first() })
-    val seekbarShadowOpacity: StateFlow<Float> = settingsRepository.seekbarShadowOpacity.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarShadowOpacity.first() })
-    val seekbarPrimaryOpacity: StateFlow<Float> = settingsRepository.seekbarPrimaryOpacity.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarPrimaryOpacity.first() })
-    val seekbarThumbRadius: StateFlow<Float> = settingsRepository.seekbarThumbRadius.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarThumbRadius.first() })
-    val seekbarUnplayedStroke: StateFlow<Float> = settingsRepository.seekbarUnplayedStroke.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarUnplayedStroke.first() })
-    val seekbarBloomDuration: StateFlow<Float> = settingsRepository.seekbarBloomDuration.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = runBlocking { settingsRepository.seekbarBloomDuration.first() })
+    val seekbarBaselineHeight: StateFlow<Float> = settingsRepository.seekbarBaselineHeight.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 5.75f)
+    val seekbarWaveMaxAmp: StateFlow<Float> = settingsRepository.seekbarWaveMaxAmp.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 8.81f)
+    val seekbarCycleLength: StateFlow<Float> = settingsRepository.seekbarCycleLength.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 126.41f)
+    val seekbarShadowOffset: StateFlow<Float> = settingsRepository.seekbarShadowOffset.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 2.42f)
+    val seekbarShadowOpacity: StateFlow<Float> = settingsRepository.seekbarShadowOpacity.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 0.50f)
+    val seekbarPrimaryOpacity: StateFlow<Float> = settingsRepository.seekbarPrimaryOpacity.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 0.92f)
+    val seekbarThumbRadius: StateFlow<Float> = settingsRepository.seekbarThumbRadius.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 7.00f)
+    val seekbarUnplayedStroke: StateFlow<Float> = settingsRepository.seekbarUnplayedStroke.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 5.75f)
+    val seekbarBloomDuration: StateFlow<Float> = settingsRepository.seekbarBloomDuration.stateIn(scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = 600f)
     
     val lightThemeForNowPlaying: StateFlow<Boolean> = settingsRepository.lightThemeForNowPlaying.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
-        initialValue = runBlocking { settingsRepository.lightThemeForNowPlaying.first() }
+        initialValue = false
     )
     
     fun setThemeMode(mode: ThemeMode) {
@@ -2172,16 +2326,18 @@ $catalog"""
                     .post(requestBody)
                     .build()
 
-                val okHttpClient = okhttp3.OkHttpClient.Builder()
+                val aiClient = okHttpClient.newBuilder()
                     .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                    .callTimeout(75, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
 
-                val response = okHttpClient.newCall(request).execute()
-                val responseString = response.body?.string() ?: ""
-
-                if (!response.isSuccessful) {
-                    throw Exception("API Error ${response.code}: $responseString")
+                val responseString = aiClient.newCall(request).execute().use { response ->
+                    val body = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        throw Exception("API Error ${response.code}: $body")
+                    }
+                    body
                 }
 
                 val parsed = org.json.JSONObject(responseString)
@@ -2456,22 +2612,24 @@ $catalog"""
             
             android.util.Log.d("CanvasFetch", "Job started, fetching url from API...")
             _canvasLoading.value = true
+            var fetchedUrl: String? = null
             try {
-                val url = canvasProvider.getCanvasUrl(track.title, track.artist, track.album)
-                android.util.Log.d("CanvasFetch", "Fetched url: $url")
-                if (url != null) {
-                    repository.updateCanvasUrl(track.id, url, System.currentTimeMillis())
+                fetchedUrl = canvasProvider.getCanvasUrl(track.title, track.artist, track.album)
+                android.util.Log.d("CanvasFetch", "Fetched url: $fetchedUrl")
+                if (fetchedUrl != null) {
+                    repository.updateCanvasUrl(track.id, fetchedUrl, System.currentTimeMillis())
                 }
-                _canvasUrl.value = url
+                _canvasUrl.value = fetchedUrl
             } catch (e: Exception) {
                 android.util.Log.e("CanvasFetch", "Error fetching url", e)
             } finally {
                 android.util.Log.d("CanvasFetch", "Setting canvasLoading to false")
                 _canvasLoading.value = false
-                
-                if (_canvasUrl.value == null) {
-                    _canvasNotFound.value = true
-                    kotlinx.coroutines.delay(5000)
+            }
+            if (fetchedUrl == null && _currentlyPlaying.value?.id == track.id) {
+                _canvasNotFound.value = true
+                kotlinx.coroutines.delay(5000)
+                if (_currentlyPlaying.value?.id == track.id) {
                     _canvasNotFound.value = false
                 }
             }
@@ -2571,6 +2729,7 @@ $catalog"""
         val rangeHistory = history.filter { it.timestamp >= rangeStart }
         val totalMs = rangeHistory.sumOf { ph -> getEffectivePlayedMs(ph, trackById[ph.trackId]) }
         val totalMinutes = totalMs / 60_000L
+        val lifetimeTotalMinutes = history.sumOf { ph -> getEffectivePlayedMs(ph, trackById[ph.trackId]) } / 60_000L
         val totalPlays = rangeHistory.size
 
         val prevRangeStart = when (timeRange) {
@@ -2700,21 +2859,22 @@ $catalog"""
         val topGenres = computeTopGenresByListeningTime(rangeHistory, trackById)
 
         val nightOwlData: List<Long> = run {
-            val minutesByHour = LongArray(24)
-            rangeHistory.forEach { ph ->
+            val msByHour = LongArray(24)
+            val hourCal = java.util.Calendar.getInstance()
+            history.forEach { ph ->
                 val track = trackById[ph.trackId]
-                val durationMin = getEffectivePlayedMs(ph, track) / 60_000L
-                val hourCal = java.util.Calendar.getInstance()
+                val durationMs = getEffectivePlayedMs(ph, track)
                 hourCal.timeInMillis = ph.timestamp
                 val hour = hourCal.get(java.util.Calendar.HOUR_OF_DAY)
-                minutesByHour[hour] += durationMin
+                msByHour[hour] += durationMs
             }
-            minutesByHour.toList()
+            msByHour.map { it / 60_000L }
         }
 
         return ListeningStatsData(
             timeRange = timeRange,
             totalMinutes = totalMinutes,
+            lifetimeTotalMinutes = lifetimeTotalMinutes,
             totalPlays = totalPlays,
             weekOverWeekPct = weekOverWeekPct,
             chartData = chartData,
@@ -2770,19 +2930,33 @@ $catalog"""
         viewModelScope.launch {
             try {
                 android.util.Log.d("ArcMusic", "embedArtworkFromUri: track=${track.title}, uri=$uri, filePath=${track.filePath}")
-                val bytes: ByteArray? = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val resultPair: Pair<ByteArray, String>? = withContext(Dispatchers.IO) {
+                    val bitmap = decodeAndResizeBitmap(uri, 1200)
+                    val encodedBytes = if (bitmap != null) {
+                        try {
+                            val baos = java.io.ByteArrayOutputStream()
+                            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, baos)
+                            baos.toByteArray()
+                        } finally {
+                            bitmap.recycle()
+                        }
+                    } else {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }
+                    if (encodedBytes == null) return@withContext null
+                    val artDir = java.io.File(context.filesDir, "track_artwork").apply { mkdirs() }
+                    val safeTrackId = track.id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    val localFile = java.io.File(artDir, "$safeTrackId.jpg")
+                    java.io.FileOutputStream(localFile).use { it.write(encodedBytes) }
+                    encodedBytes to "file://${localFile.absolutePath}"
                 }
-                android.util.Log.d("ArcMusic", "embedArtworkFromUri: bytes read=${bytes?.size ?: 0}")
-                if (bytes != null) {
-                    val mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
-                    android.util.Log.d("ArcMusic", "embedArtworkFromUri: mimeType=$mimeType, calling embedArtworkBytes")
-                    val success = com.aeswox.arcmusic.utils.TaggingHelper.embedArtworkBytes(context, track.filePath, bytes, mimeType)
+                android.util.Log.d("ArcMusic", "embedArtworkFromUri: bytes read=${resultPair?.first?.size ?: 0}")
+                if (resultPair != null) {
+                    val (bytes, persistedUri) = resultPair
+                    val success = com.aeswox.arcmusic.utils.TaggingHelper.embedArtworkBytes(context, track.filePath, bytes, "image/jpeg")
                     android.util.Log.d("ArcMusic", "embedArtworkFromUri: embedArtworkBytes result=$success")
                     if (success) {
-                        // Update the DB so the Room query stops returning this track as missing
-                        repository.updateTrackArtwork(track.id, uri.toString())
-                        // No manual update needed, the Flow will automatically re-emit when DB updates.
+                        repository.updateTrackArtwork(track.id, persistedUri)
                         withContext(Dispatchers.Main) {
                             android.widget.Toast.makeText(context, "Artwork embedded successfully!", android.widget.Toast.LENGTH_SHORT).show()
                         }
@@ -2850,8 +3024,9 @@ $catalog"""
                 val url = artworkRepository.fetchBestArtistImage(track.artist, track.title)
                 if (url != null) {
                     val request = okhttp3.Request.Builder().url(url).build()
-                    val response = okhttp3.OkHttpClient().newCall(request).execute()
-                    val bytes = response.body?.bytes()
+                    val bytes = okHttpClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) response.body?.bytes() else null
+                    }
                     if (bytes != null) {
                         val success = com.aeswox.arcmusic.utils.TaggingHelper.embedArtworkBytes(context, track.filePath, bytes)
                         if (success) {
@@ -2969,16 +3144,14 @@ $catalog"""
     fun importM3uPlaylist(context: android.content.Context, uri: android.net.Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val inputStream = context.contentResolver.openInputStream(uri)
-                if (inputStream == null) {
+                val lines = context.contentResolver.openInputStream(uri)?.use { inputStream ->
+                    inputStream.bufferedReader().use { it.readLines() }
+                } ?: run {
                     withContext(Dispatchers.Main) {
                         android.widget.Toast.makeText(context, "Could not open file", android.widget.Toast.LENGTH_SHORT).show()
                     }
                     return@launch
                 }
-                
-                val lines = inputStream.bufferedReader().readLines()
-                inputStream.close()
                 
                 val paths = lines.map { it.trim() }
                     .filter { it.isNotEmpty() && !it.startsWith("#") }
@@ -3060,18 +3233,17 @@ $catalog"""
                     return@launch
                 }
                 
-                val writer = outputStream.bufferedWriter()
-                writer.write("#EXTM3U\n")
-                
-                for (track in tracks) {
-                    val durationSec = track.durationMs / 1000
-                    writer.write("#EXTINF:${durationSec},${track.artist} - ${track.title}\n")
-                    writer.write("${track.filePath}\n")
+                outputStream.use { fos ->
+                    fos.bufferedWriter().use { writer ->
+                        writer.write("#EXTM3U\n")
+                        for (track in tracks) {
+                            val durationSec = track.durationMs / 1000
+                            writer.write("#EXTINF:${durationSec},${track.artist} - ${track.title}\n")
+                            writer.write("${track.filePath}\n")
+                        }
+                        writer.flush()
+                    }
                 }
-                
-                writer.flush()
-                writer.close()
-                outputStream.close()
                 
                 withContext(Dispatchers.Main) {
                     android.widget.Toast.makeText(context, "Playlist exported successfully", android.widget.Toast.LENGTH_SHORT).show()

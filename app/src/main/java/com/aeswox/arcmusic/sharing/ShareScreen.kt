@@ -192,10 +192,12 @@ fun ShareScreen(
                     viewModel.cancelTransfer()
                 },
                 onNfcTokenChanged = { token ->
+                    if (!permissionsState.allPermissionsGranted) return@DeviceDiscoveryCard
                     com.aeswox.arcmusic.sharing.NfcShareService.currentToken = token
                     viewModel.stopAdvertising()
                     viewModel.startAdvertising(token)
                 },
+                permissionsGranted = permissionsState.allPermissionsGranted,
                 onRetry = {
                     AppHaptics.click()
                     viewModel.startDiscovery()
@@ -289,6 +291,7 @@ private fun DeviceDiscoveryCard(
     onEndpointClick: (String) -> Unit,
     onCancelTransfer: () -> Unit,
     onNfcTokenChanged: (String?) -> Unit,
+    permissionsGranted: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -307,7 +310,8 @@ private fun DeviceDiscoveryCard(
         mutableStateOf(hasNfc && sharedPrefs.getBoolean("is_nfc_enabled", false)) 
     }
     
-    LaunchedEffect(isNfcEnabled) {
+    LaunchedEffect(isNfcEnabled, permissionsGranted) {
+        if (!permissionsGranted) return@LaunchedEffect
         if (isNfcEnabled) {
             val token = java.util.UUID.randomUUID().toString().take(8)
             onNfcTokenChanged(token)

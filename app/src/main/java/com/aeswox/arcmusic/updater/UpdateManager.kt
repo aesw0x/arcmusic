@@ -157,36 +157,41 @@ class UpdateManager(private val context: Context) {
         // Poll progress
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             var isDownloading = true
-            while (isDownloading) {
-                val query = DownloadManager.Query().setFilterById(downloadId)
-                val cursor = downloadManager.query(query)
-                if (cursor != null && cursor.moveToFirst()) {
-                    val statusColumn = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                    if (statusColumn >= 0) {
-                        val status = cursor.getInt(statusColumn)
-                        if (status == DownloadManager.STATUS_SUCCESSFUL || status == DownloadManager.STATUS_FAILED) {
+            try {
+                while (isDownloading) {
+                    val query = DownloadManager.Query().setFilterById(downloadId)
+                    downloadManager.query(query)?.use { cursor ->
+                        if (!cursor.moveToFirst()) {
                             isDownloading = false
-                        } else if (status == DownloadManager.STATUS_RUNNING) {
-                            val downloadedColumn = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                            val totalColumn = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                            
-                            if (downloadedColumn >= 0 && totalColumn >= 0) {
-                                val downloaded = cursor.getLong(downloadedColumn)
-                                val total = cursor.getLong(totalColumn)
-                                if (total > 0) {
-                                    val progress = downloaded.toFloat() / total.toFloat()
-                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                        onProgress(progress)
+                        } else {
+                            val statusColumn = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                            if (statusColumn >= 0) {
+                                val status = cursor.getInt(statusColumn)
+                                if (status == DownloadManager.STATUS_SUCCESSFUL || status == DownloadManager.STATUS_FAILED) {
+                                    isDownloading = false
+                                } else if (status == DownloadManager.STATUS_RUNNING) {
+                                    val downloadedColumn = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                    val totalColumn = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                                    if (downloadedColumn >= 0 && totalColumn >= 0) {
+                                        val downloaded = cursor.getLong(downloadedColumn)
+                                        val total = cursor.getLong(totalColumn)
+                                        if (total > 0) {
+                                            val progress = downloaded.toFloat() / total.toFloat()
+                                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                onProgress(progress)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                    } ?: run { isDownloading = false }
+                    if (isDownloading) {
+                        kotlinx.coroutines.delay(100)
                     }
                 }
-                cursor?.close()
-                if (isDownloading) {
-                    kotlinx.coroutines.delay(100)
-                }
+            } finally {
+                runCatching { context.unregisterReceiver(onComplete) }
             }
         }
     }

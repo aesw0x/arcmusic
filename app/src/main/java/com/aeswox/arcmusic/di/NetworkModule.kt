@@ -28,9 +28,10 @@ object NetworkModule {
 
     @Provides
     @Singleton
-    fun provideDeezerRetrofit(moshi: Moshi): Retrofit {
+    fun provideDeezerRetrofit(moshi: Moshi, okHttpClient: OkHttpClient): Retrofit {
         return Retrofit.Builder()
             .baseUrl("https://api.deezer.com/")
+            .client(okHttpClient)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
     }
@@ -44,12 +45,18 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideOkHttpClient(): OkHttpClient {
-        return OkHttpClient.Builder().addInterceptor { chain ->
-            val request = chain.request().newBuilder()
-                .header("User-Agent", "ArcMusic/1.0 ( contact@arcmusic.app )")
-                .build()
-            chain.proceed(request)
-        }.build()
+        return OkHttpClient.Builder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(35, java.util.concurrent.TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                    .header("User-Agent", "ArcMusic/1.0 ( contact@arcmusic.app )")
+                    .build()
+                chain.proceed(request)
+            }
+            .build()
     }
 
     @Provides

@@ -27,10 +27,11 @@ fun Modifier.jellyClick(
     onClickLabel: String? = null,
     role: Role? = null,
     scaleDownTo: Float = 0.95f,
+    showRipple: Boolean = true,
     onClick: () -> Unit
 ): Modifier = composed {
     val actualInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
-    val actualIndication = indication ?: LocalIndication.current
+    val actualIndication = if (!showRipple) null else (indication ?: LocalIndication.current)
     
     val isPressed by actualInteractionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -71,10 +72,11 @@ fun Modifier.jellyCombinedClickable(
     onLongClick: (() -> Unit)? = null,
     onDoubleClick: (() -> Unit)? = null,
     scaleDownTo: Float = 0.95f,
+    showRipple: Boolean = true,
     onClick: () -> Unit
 ): Modifier = composed {
     val actualInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
-    val actualIndication = indication ?: LocalIndication.current
+    val actualIndication = if (!showRipple) null else (indication ?: LocalIndication.current)
     
     val isPressed by actualInteractionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(

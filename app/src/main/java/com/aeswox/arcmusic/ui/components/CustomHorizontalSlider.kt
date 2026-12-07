@@ -26,6 +26,7 @@ fun CustomHorizontalSlider(
     var width by remember { mutableStateOf(0f) }
     
     val rangeSize = valueRange.endInclusive - valueRange.start
+    val currentOnValueChange by androidx.compose.runtime.rememberUpdatedState(onValueChange)
     
     val trackHeight = 14.dp
     val thumbRadius = 14.dp
@@ -44,7 +45,7 @@ fun CustomHorizontalSlider(
             .height(thumbRadius * 2)
             .fillMaxWidth()
             .onSizeChanged { width = it.width.toFloat() }
-            .pointerInput(enabled) {
+            .pointerInput(enabled, valueRange) {
                 if (!enabled) return@pointerInput
                 awaitPointerEventScope {
                     while (true) {
@@ -52,13 +53,15 @@ fun CustomHorizontalSlider(
                         if (event.changes.isNotEmpty()) {
                             val change = event.changes.first()
                             if (change.pressed) {
-                                val x = change.position.x
-                                val thumbRadiusPx = thumbRadius.toPx()
-                                val trackWidthPx = width - thumbRadiusPx * 2
-                                if (trackWidthPx > 0) {
-                                    val newNormalized = ((x - thumbRadiusPx) / trackWidthPx).coerceIn(0f, 1f)
-                                    val newValue = newNormalized * rangeSize + valueRange.start
-                                    onValueChange(newValue)
+                                if (width > 0f && rangeSize > 0f) {
+                                    val x = change.position.x
+                                    val thumbRadiusPx = thumbRadius.toPx()
+                                    val trackWidthPx = width - thumbRadiusPx * 2
+                                    if (trackWidthPx > 0) {
+                                        val newNormalized = ((x - thumbRadiusPx) / trackWidthPx).coerceIn(0f, 1f)
+                                        val newValue = newNormalized * rangeSize + valueRange.start
+                                        currentOnValueChange(newValue)
+                                    }
                                 }
                                 change.consume()
                             }
@@ -67,7 +70,7 @@ fun CustomHorizontalSlider(
                 }
             }
     ) {
-        if (width == 0f) return@Canvas
+        if (width <= 0f || rangeSize <= 0f) return@Canvas
 
         val trackHeightPx = trackHeight.toPx()
         val thumbRadiusPx = thumbRadius.toPx()

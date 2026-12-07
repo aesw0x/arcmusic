@@ -12,13 +12,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.SubcomposeAsyncImage
+import com.aeswox.arcmusic.ui.animations.HeroPainterCache
 
 @Composable
 fun ArtistImage(
     model: Any?,
     contentDescription: String?,
     modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    onPainterReady: ((androidx.compose.ui.graphics.painter.Painter?) -> Unit)? = null,
 ) {
     if (model == null || model == "" || model == com.aeswox.arcmusic.R.drawable.ic_default_artwork) {
         DefaultArtistImage(modifier = modifier)
@@ -28,6 +30,14 @@ fun ArtistImage(
             contentDescription = contentDescription,
             contentScale = contentScale,
             modifier = modifier,
+            onSuccess = {
+                HeroPainterCache.put(model, it.painter)
+                onPainterReady?.invoke(it.painter)
+            },
+            onError = {
+                HeroPainterCache.markFailed(model)
+                onPainterReady?.invoke(null)
+            },
             error = {
                 DefaultArtistImage(modifier = Modifier.fillMaxSize())
             }

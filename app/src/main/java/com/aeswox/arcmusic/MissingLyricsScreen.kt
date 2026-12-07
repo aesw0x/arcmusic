@@ -34,6 +34,7 @@ import coil.compose.AsyncImage
 
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -53,6 +54,20 @@ fun MissingLyricsScreen(
     val isSyncing by viewModel.isSyncingLyrics.collectAsState()
     val glowIntensity by viewModel.glowIntensity.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
+    var pendingAttachTrackId by androidx.compose.runtime.saveable.rememberSaveable {
+        androidx.compose.runtime.mutableStateOf<String?>(null)
+    }
+    val attachLrcLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val targetTrack = pendingAttachTrackId?.let { id ->
+            missingLyricsTracks.find { it.id == id }
+        }
+        pendingAttachTrackId = null
+        if (uri != null && targetTrack != null) {
+            viewModel.attachLrcFileToTrack(context, targetTrack, uri)
+        }
+    }
 
     val isMiniPlayerVisible by viewModel.isMiniPlayerVisible.collectAsState()
     val currentlyPlaying by viewModel.currentlyPlaying.collectAsState()
@@ -257,11 +272,14 @@ fun MissingLyricsScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                 }
 
-                itemsIndexed(missingLyricsTracks) { index, track ->
+                itemsIndexed(missingLyricsTracks, key = { _, track -> track.id }) { index, track ->
                     StaggeredListItem(index = index) {
                         MissingLyricTrackItem(
                             track = track,
-                            onAttachClick = { uri -> viewModel.attachLrcFileToTrack(context, track, uri) },
+                            onAttachClick = {
+                                pendingAttachTrackId = track.id
+                                attachLrcLauncher.launch(arrayOf("*/*"))
+                            },
                             onFetchClick = { viewModel.fetchLyricsForTrack(context, track) }
                         )
                     }
@@ -280,16 +298,9 @@ fun MissingLyricsScreen(
 @Composable
 fun MissingLyricTrackItem(
     track: com.aeswox.arcmusic.db.entities.Track,
-    onAttachClick: (android.net.Uri) -> Unit,
+    onAttachClick: () -> Unit,
     onFetchClick: () -> Unit
 ) {
-    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
-        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            onAttachClick(uri)
-        }
-    }
 
     Row(
         modifier = Modifier
@@ -386,7 +397,7 @@ fun MissingLyricTrackItem(
         // Buttons
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             JellyFilledIconButton(
-                onClick = { launcher.launch(arrayOf("*/*")) },
+                onClick = onAttachClick,
                 modifier = Modifier.size(36.dp),
                 colors = IconButtonDefaults.filledIconButtonColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,

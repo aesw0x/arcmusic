@@ -1,6 +1,8 @@
 package com.aeswox.arcmusic.network
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,19 +25,14 @@ data class CanvasArtwork(
 }
 
 @Singleton
-class AppleMusicCanvasProvider @Inject constructor() {
-
-    private val client by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .build()
-    }
+class AppleMusicCanvasProvider @Inject constructor(
+    private val client: OkHttpClient
+) {
 
     // ── Token cache ───────────────────────────────────────────────────────────
-    private var cachedToken: String? = null
-    private var tokenExpiryMs: Long = 0L
+    private val tokenMutex = Mutex()
+    @Volatile private var cachedToken: String? = null
+    @Volatile private var tokenExpiryMs: Long = 0L
 
     // ── Result cache ──────────────────────────────────────────────────────────
     private data class CacheEntry(val url: String?, val expiresAtMs: Long)
@@ -68,51 +65,59 @@ class AppleMusicCanvasProvider @Inject constructor() {
     // ── Token scraping ────────────────────────────────────────────────────────
 
     private suspend fun getOrFetchToken(): String = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        if (cachedToken != null && now < tokenExpiryMs - 60_000) return@withContext cachedToken!!
-        try {
-            val html = client.newCall(
-                Request.Builder().url("https://music.apple.com/us/browse")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                    .build()
-            ).execute().use { r -> if (!r.isSuccessful) return@use null; r.body?.string() }
-                ?: return@withContext cachedToken ?: ""
-
-            val scriptRegex = Pattern.compile("/assets/index(?:-legacy)?[~-][a-zA-Z0-9_-]+\\.js")
-            val matcher = scriptRegex.matcher(html)
-            val scripts = mutableListOf<String>()
-            while (matcher.find()) { val s = matcher.group(); if (!scripts.contains(s)) scripts.add(s) }
-
-            var fetchedToken: String? = null
-            for (scriptPath in scripts) {
-                val scriptText = client.newCall(
-                    Request.Builder().url("https://music.apple.com$scriptPath")
+        val nowFast = System.currentTimeMillis()
+        cachedToken?.let { token ->
+            if (nowFast < tokenExpiryMs - 60_000) return@withContext token
+        }
+        tokenMutex.withLock {
+            val now = System.currentTimeMillis()
+            cachedToken?.let { token ->
+                if (now < tokenExpiryMs - 60_000) return@withLock token
+            }
+            try {
+                val html = client.newCall(
+                    Request.Builder().url("https://music.apple.com/us/browse")
                         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                         .build()
-                ).execute().use { r -> if (!r.isSuccessful) return@use null; r.body?.string() } ?: continue
+                ).execute().use { r -> if (!r.isSuccessful) return@use null; r.body?.string() }
+                    ?: return@withLock cachedToken ?: ""
 
-                val tMatcher = Pattern.compile("ey[a-zA-Z0-9_-]+\\.ey[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+").matcher(scriptText)
-                while (tMatcher.find()) {
-                    val token = tMatcher.group()
-                    try {
-                        val parts = token.split(".")
-                        if (parts.size >= 2) {
-                            val decoded = String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
-                            if (decoded.contains("iss") && decoded.contains("exp")) {
-                                val expIdx = decoded.indexOf("\"exp\":")
-                                if (expIdx != -1) {
-                                    val expSec = decoded.substring(expIdx + 6).takeWhile { it.isDigit() }.toLongOrNull() ?: 0L
-                                    if (expSec * 1000 > now) { fetchedToken = token; tokenExpiryMs = expSec * 1000; break }
+                val scriptRegex = Pattern.compile("/assets/index(?:-legacy)?[~-][a-zA-Z0-9_-]+\\.js")
+                val matcher = scriptRegex.matcher(html)
+                val scripts = mutableListOf<String>()
+                while (matcher.find()) { val s = matcher.group(); if (!scripts.contains(s)) scripts.add(s) }
+
+                var fetchedToken: String? = null
+                for (scriptPath in scripts) {
+                    val scriptText = client.newCall(
+                        Request.Builder().url("https://music.apple.com$scriptPath")
+                            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                            .build()
+                    ).execute().use { r -> if (!r.isSuccessful) return@use null; r.body?.string() } ?: continue
+
+                    val tMatcher = Pattern.compile("ey[a-zA-Z0-9_-]+\\.ey[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+").matcher(scriptText)
+                    while (tMatcher.find()) {
+                        val token = tMatcher.group()
+                        try {
+                            val parts = token.split(".")
+                            if (parts.size >= 2) {
+                                val decoded = String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
+                                if (decoded.contains("iss") && decoded.contains("exp")) {
+                                    val expIdx = decoded.indexOf("\"exp\":")
+                                    if (expIdx != -1) {
+                                        val expSec = decoded.substring(expIdx + 6).takeWhile { it.isDigit() }.toLongOrNull() ?: 0L
+                                        if (expSec * 1000 > now) { fetchedToken = token; tokenExpiryMs = expSec * 1000; break }
+                                    }
                                 }
                             }
-                        }
-                    } catch (_: Exception) {}
+                        } catch (_: Exception) {}
+                    }
+                    if (fetchedToken != null) break
                 }
-                if (fetchedToken != null) break
-            }
-            if (fetchedToken != null) cachedToken = fetchedToken
-            cachedToken ?: ""
-        } catch (_: Exception) { cachedToken ?: "" }
+                if (fetchedToken != null) cachedToken = fetchedToken
+                cachedToken ?: ""
+            } catch (_: Exception) { cachedToken ?: "" }
+        }
     }
 
     // ── Catalog search ────────────────────────────────────────────────────────

@@ -100,7 +100,7 @@ fun SettingsScreen(
     var apiKeyInput by remember { mutableStateOf("") }
     
     var showExportPlaylistDialog by remember { mutableStateOf(false) }
-    var playlistToExport by remember { mutableStateOf<String?>(null) }
+    var playlistToExport by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -113,8 +113,10 @@ fun SettingsScreen(
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("audio/mpegurl")
     ) { uri ->
-        if (uri != null && playlistToExport != null) {
-            onExportM3u(uri, playlistToExport!!)
+        val targetPlaylist = playlistToExport
+        if (uri != null && targetPlaylist != null) {
+            onExportM3u(uri, targetPlaylist)
+            playlistToExport = null
         }
     }
     

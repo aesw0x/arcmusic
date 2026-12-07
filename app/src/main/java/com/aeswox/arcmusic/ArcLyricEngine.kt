@@ -60,6 +60,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aeswox.arcmusic.data.model.SyncedLine
 import com.aeswox.arcmusic.data.model.SyncedWord
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 
@@ -166,16 +167,41 @@ private fun reconcileArcLyricPosition(displayedMs: Long, reportedMs: Long): Long
     else reportedMs
 
 @Composable
-internal fun rememberArcLyricClock(positionMs: Long, isPlaying: Boolean): MutableLongState {
-    val clock = remember { mutableLongStateOf(positionMs) }
+internal fun rememberArcLyricClock(
+    positionProvider: () -> Long,
+    isPlaying: Boolean,
+    active: Boolean = true,
+): MutableLongState {
+    val clock = remember { mutableLongStateOf(positionProvider()) }
     val foreground = rememberArcIsForeground()
-    LaunchedEffect(positionMs, isPlaying, foreground) {
-        clock.longValue = reconcileArcLyricPosition(clock.longValue, positionMs)
-        if (!isPlaying || !foreground) return@LaunchedEffect
-        val firstFrame = withFrameMillis { it }
+    val latestPosProvider by rememberUpdatedState(positionProvider)
+
+    LaunchedEffect(isPlaying, foreground, active) {
+        if (!foreground || !active) return@LaunchedEffect
+        if (!isPlaying) {
+            snapshotFlow { latestPosProvider() }
+                .distinctUntilChanged()
+                .collect { clock.longValue = it }
+            return@LaunchedEffect
+        }
+        val initialReported = latestPosProvider()
+        clock.longValue = reconcileArcLyricPosition(clock.longValue, initialReported)
+        var lastObservedReported = initialReported
+        var anchorPos = clock.longValue
+        var anchorFrame = withFrameMillis { it }
         while (true) {
             withFrameMillis { frame ->
-                clock.longValue = maxOf(clock.longValue, positionMs + frame - firstFrame)
+                val reported = latestPosProvider()
+                if (reported != lastObservedReported) {
+                    val jumpedBackward = reported < lastObservedReported - 50L
+                    lastObservedReported = reported
+                    val reconciled = if (jumpedBackward) reported else reconcileArcLyricPosition(clock.longValue, reported)
+                    clock.longValue = reconciled
+                    anchorPos = reconciled
+                    anchorFrame = frame
+                } else {
+                    clock.longValue = maxOf(clock.longValue, anchorPos + (frame - anchorFrame))
+                }
             }
         }
     }
@@ -205,14 +231,6 @@ fun SyncedLine.lineEndMs(): Long {
 }
 
 private fun smooth(fraction: Float) = fraction * fraction * (3f - 2f * fraction)
-
-/** Whether anything on this line is off the floor at [positionMs]. */
-private fun SyncedLine.isLifted(positionMs: Long): Boolean {
-    val ws = words ?: return false
-    if (ws.isEmpty()) return false
-    if (positionMs <= ws.first().time.toLong()) return false
-    return positionMs < ws.last().time.toLong() + RISE_MS.toLong() || isGrowing(positionMs)
-}
 
 /** 0..1 lift for the word at [index]. */
 private fun SyncedLine.wordLift(index: Int, positionMs: Long): Float {
@@ -259,36 +277,43 @@ private fun SyncedLine.revealedChars(positionMs: Long): Float {
     return line.length.toFloat()
 }
 
-/** Character spans for each word within [line]. */
-private val SyncedLine.wordSpans: List<IntRange>
-    get() {
-        val ws = words ?: return emptyList()
-        var offset = 0
-        return ws.map { word ->
-            val start = line.indexOf(word.word, offset).takeIf { it >= 0 } ?: offset
-            val end = start + word.word.length
-            offset = end
-            start until end
+private class PrecomputedLyricData(
+    val wordSpans: List<IntRange>,
+    val growingWords: List<ArcGrowingWord>,
+    val growingByIndex: Map<Int, ArcGrowingWord>,
+    val endMs: Long,
+) {
+    fun isGrowing(positionMs: Long): Boolean =
+        growingWords.any { positionMs >= it.startMs && positionMs <= it.restsAtMs }
+
+    fun isLifted(line: SyncedLine, positionMs: Long): Boolean {
+        val ws = line.words ?: return false
+        if (ws.isEmpty()) return false
+        if (positionMs <= ws.first().time.toLong()) return false
+        return positionMs < ws.last().time.toLong() + RISE_MS.toLong() || isGrowing(positionMs)
+    }
+}
+
+private fun SyncedLine.precompute(): PrecomputedLyricData {
+    val ws = words ?: return PrecomputedLyricData(emptyList(), emptyList(), emptyMap(), lineEndMs())
+    var offset = 0
+    val spans = ArrayList<IntRange>(ws.size)
+    val growing = mutableListOf<ArcGrowingWord>()
+    val byIndex = HashMap<Int, ArcGrowingWord>(4)
+    ws.forEachIndexed { index, word ->
+        val start = line.indexOf(word.word, offset).takeIf { it >= 0 } ?: offset
+        val end = start + word.word.length
+        offset = end
+        spans.add(start until end)
+        val endMs = ws.endMsAt(index)
+        if (arcCanGrow(word.word, word.time.toLong(), endMs)) {
+            val gw = ArcGrowingWord(index, word.word, word.time.toLong(), endMs)
+            growing.add(gw)
+            byIndex[index] = gw
         }
     }
-
-/** Words held long enough to animate a letter at a time. */
-private val SyncedLine.growingWords: List<ArcGrowingWord>
-    get() {
-        val ws = words ?: return emptyList()
-        return ws.mapIndexedNotNull { index, word ->
-            val endMs = ws.endMsAt(index)
-            if (arcCanGrow(word.word, word.time.toLong(), endMs)) ArcGrowingWord(index, word.word, word.time.toLong(), endMs) else null
-        }
-    }
-
-/** The letter-by-letter treatment for word [index], where it has earned one. */
-private fun SyncedLine.growingAt(index: Int): ArcGrowingWord? =
-    growingWords.firstOrNull { it.index == index }
-
-/** Whether any word on this line is mid-flight at [positionMs]. */
-private fun SyncedLine.isGrowing(positionMs: Long): Boolean =
-    growingWords.any { positionMs >= it.startMs && positionMs <= it.restsAtMs }
+    return PrecomputedLyricData(spans, growing, byIndex, lineEndMs())
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // GrowingWord — per-character swell physics
@@ -496,13 +521,13 @@ private fun ContentDrawScope.sweepTo(layout: TextLayoutResult, revealedChars: Fl
 
 /** Lifts words off the baseline using clip-and-replay per word. */
 private fun ContentDrawScope.riseWith(
-    layout: TextLayoutResult, line: SyncedLine, positionMs: Long,
+    layout: TextLayoutResult, line: SyncedLine, data: PrecomputedLyricData, positionMs: Long,
     inset: Float, peak: Float, growth: ArcCharGrowth,
 ) {
-    if (!line.isLifted(positionMs)) { drawContent(); return }
+    if (!data.isLifted(line, positionMs)) { drawContent(); return }
     val em = layout.layoutInput.style.fontSize.toPx()
     val overhang = GLOW_ROOM.toPx()
-    val spans = line.wordSpans
+    val spans = data.wordSpans
     for (visualLine in 0 until layout.lineCount) {
         val lineStart = layout.getLineStart(visualLine)
         val lineEnd = layout.getLineEnd(visualLine, visibleEnd = true)
@@ -517,7 +542,7 @@ private fun ContentDrawScope.riseWith(
             val start = maxOf(span.first, lineStart)
             val end = minOf(span.last + 1, lineEnd)
             if (start >= end) continue
-            val held = line.growingAt(index)?.takeIf { positionMs in it.startMs..it.restsAtMs }
+            val held = data.growingByIndex[index]?.takeIf { positionMs in it.startMs..it.restsAtMs }
             val lift = line.wordLift(index, positionMs)
             if (held == null && lift <= 0.01f) continue
             val from = layout.xOn(start, visualLine, inset)
@@ -531,7 +556,7 @@ private fun ContentDrawScope.riseWith(
             if (start > at) sliceRisen(edge, top, wordFrom, bottom, 0f)
             
             if (held != null) {
-                growEach(layout, held, line, positionMs, visualLine, start, end, top, bottom, inset, peak, em, growth)
+                growEach(layout, held, line, data, positionMs, visualLine, start, end, top, bottom, inset, peak, em, growth)
             } else {
                 sliceRisen(wordFrom, top - peak, wordTo, bottom, -lift * peak)
             }
@@ -543,12 +568,12 @@ private fun ContentDrawScope.riseWith(
 
 /** Letter-by-letter swell for a held word. */
 private fun ContentDrawScope.growEach(
-    layout: TextLayoutResult, word: ArcGrowingWord, line: SyncedLine,
+    layout: TextLayoutResult, word: ArcGrowingWord, line: SyncedLine, data: PrecomputedLyricData,
     positionMs: Long, visualLine: Int, start: Int, end: Int,
     top: Float, bottom: Float, inset: Float, peak: Float, em: Float, growth: ArcCharGrowth,
 ) {
     val fall = line.wordFall(word.index, positionMs)
-    val first = line.wordSpans.getOrNull(word.index)?.first ?: return
+    val first = data.wordSpans.getOrNull(word.index)?.first ?: return
     val ceiling = top - peak * GROW_HEADROOM
     val middle = (top + bottom) / 2f
     for (char in start until end) {
@@ -571,15 +596,15 @@ private fun ContentDrawScope.growEach(
 
 /** Bloom mask: draws each held-note letter clipped to its own brightness. */
 private fun ContentDrawScope.glowGrown(
-    layout: TextLayoutResult, line: SyncedLine, positionMs: Long,
+    layout: TextLayoutResult, line: SyncedLine, data: PrecomputedLyricData, positionMs: Long,
     inset: Float, peak: Float, growth: ArcCharGrowth,
 ) {
-    if (!line.isGrowing(positionMs)) return
+    if (!data.isGrowing(positionMs)) return
     val em = layout.layoutInput.style.fontSize.toPx()
     val length = layout.layoutInput.text.length
-    for (word in line.growingWords) {
+    for (word in data.growingWords) {
         if (positionMs < word.startMs || positionMs > word.restsAtMs) continue
-        val span = line.wordSpans.getOrNull(word.index) ?: continue
+        val span = data.wordSpans.getOrNull(word.index) ?: continue
         val fall = line.wordFall(word.index, positionMs)
         for (char in span.first..minOf(span.last, length - 1)) {
             word.sampleInto(char - span.first, positionMs, growth)
@@ -629,6 +654,7 @@ internal fun ArcSweptLyricLine(
     alignEnd: Boolean = false,
 ) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
+    val precomputed = remember(line) { line.precompute() }
     val growth = remember { ArcCharGrowth() }
     val room = Modifier.padding(GLOW_ROOM)
 
@@ -637,22 +663,23 @@ internal fun ArcSweptLyricLine(
         animationSpec = androidx.compose.animation.core.tween(durationMillis = 400, easing = CubicBezierEasing(0.41f, 0f, 0.12f, 0.99f)),
         label = "activeAlpha",
     )
+    val isLineAnimating = feather || activeAlpha > 0.001f || glowAlpha > 0.01f
 
     val riseAgainst: (Modifier) -> Modifier = { inner ->
-        if (!rise || line.words.isNullOrEmpty()) {
+        if (!isLineAnimating || !rise || line.words.isNullOrEmpty()) {
             inner
         } else {
             Modifier.drawWithContent {
                 val measured = layout
                 if (measured == null) drawContent()
-                else riseWith(measured, line, clock.longValue, if (glowAlpha > 0f) GLOW_ROOM.toPx() else 0f, WORD_RISE.toPx(), growth)
+                else riseWith(measured, line, precomputed, clock.longValue, if (glowAlpha > 0f) GLOW_ROOM.toPx() else 0f, WORD_RISE.toPx(), growth)
             }.then(inner)
         }
     }
 
     val sweep = Modifier.drawWithContent {
         val position = clock.longValue
-        val endMs = line.lineEndMs()
+        val endMs = precomputed.endMs
         when {
             position >= endMs -> drawContent()
             position <= line.time.toLong() -> Unit
@@ -691,29 +718,31 @@ internal fun ArcSweptLyricLine(
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithContent {
                         val measured = layout ?: return@drawWithContent
-                        glowGrown(measured, line, clock.longValue, GLOW_ROOM.toPx(), WORD_RISE.toPx(), growth)
+                        glowGrown(measured, line, precomputed, clock.longValue, GLOW_ROOM.toPx(), WORD_RISE.toPx(), growth)
                     },
             )
         }
-        // Layer 3: lit sweep
-        Text(
-            text = line.line,
-            style = style,
-            color = textColor,
-            textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
-            maxLines = maxLines,
-            overflow = overflow,
-            modifier = riseAgainst(
-                Modifier
-                    .graphicsLayer {
-                        alpha = activeAlpha
-                        compositingStrategy = if (feather) CompositingStrategy.Offscreen
-                        else CompositingStrategy.Auto
-                    }
-                    .then(room)
-                    .then(sweep)
-            ),
-        )
+        // Layer 3: lit sweep (skip composing completely once faded out)
+        if (feather || activeAlpha > 0.001f) {
+            Text(
+                text = line.line,
+                style = style,
+                color = textColor,
+                textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
+                maxLines = maxLines,
+                overflow = overflow,
+                modifier = riseAgainst(
+                    Modifier
+                        .graphicsLayer {
+                            alpha = activeAlpha
+                            compositingStrategy = if (feather) CompositingStrategy.Offscreen
+                            else CompositingStrategy.Auto
+                        }
+                        .then(room)
+                        .then(sweep)
+                ),
+            )
+        }
     }
 }
 
@@ -765,7 +794,7 @@ private fun arcKeepScrollInList(listState: LazyListState) = object : NestedScrol
 @Composable
 internal fun ArcLyricsPanel(
     lines: List<SyncedLine>,
-    positionMs: Long,
+    positionProvider: () -> Long,
     isPlaying: Boolean,
     textColor: Color,
     onSeekToLine: (Long) -> Unit,
@@ -775,10 +804,12 @@ internal fun ArcLyricsPanel(
     onHideControls: () -> Unit,
     onScrollingChange: (Boolean) -> Unit = {},
     isHeroMode: Boolean = false,
+    active: Boolean = true,
+    applyFadingEdges: Boolean = true,
     topPadding: androidx.compose.ui.unit.Dp = 40.dp,
     modifier: Modifier = Modifier,
 ) {
-    val clock = rememberArcLyricClock(positionMs, isPlaying)
+    val clock = rememberArcLyricClock(positionProvider, isPlaying, active = active)
     val isSynced = remember(lines) { lines.any { it.time > 0 } }
 
     val activeRows by remember(lines, isSynced) {
@@ -906,7 +937,7 @@ internal fun ArcLyricsPanel(
                 .fillMaxSize()
                 .nestedScroll(controlsOnScroll)
                 .nestedScroll(keepScroll)
-                .arcFadingEdges(if (isHeroMode) 12.dp else 28.dp),
+                .let { if (applyFadingEdges) it.arcFadingEdges(if (isHeroMode) 12.dp else 28.dp) else it },
             contentPadding = if (isHeroMode) PaddingValues(
                 top = containerHeightDp * 0.5f,
                 bottom = containerHeightDp * 0.5f,

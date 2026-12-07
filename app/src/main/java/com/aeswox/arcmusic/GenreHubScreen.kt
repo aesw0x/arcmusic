@@ -1,5 +1,7 @@
 package com.aeswox.arcmusic
 
+import com.aeswox.arcmusic.ui.animations.LibraryHeroKind
+import com.aeswox.arcmusic.ui.animations.LibraryHeroSelection
 import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -47,9 +49,14 @@ fun GenreHubScreenContent(
     onNavigateToAlbum: (String) -> Unit = {},
     onNavigateToArtist: (String) -> Unit = {},
     onSongClick: (Track, List<Track>) -> Unit = { _, _ -> },
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
 ) {
     val viewModel: MusicViewModel = hiltViewModel()
+    val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val useHeroMorph = immersiveMode && onOpenHeroDetails != null
     val libraryTracks by viewModel.libraryTracks.collectAsState()
     val libraryAlbums by viewModel.libraryAlbums.collectAsState()
     val libraryArtists by viewModel.libraryArtists.collectAsState()
@@ -85,6 +92,7 @@ fun GenreHubScreenContent(
     LazyColumn(
         contentPadding = PaddingValues(top = 24.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(32.dp),
+        userScrollEnabled = isHeroInteractive,
         modifier = modifier.physicsBounceOverscroll().fillMaxSize()
     ) {
         item {
@@ -130,7 +138,12 @@ fun GenreHubScreenContent(
             item {
                 GenreEssentialAlbumsSection(
                     albums = genreAlbums.take(15),
-                    onNavigateToAlbum = onNavigateToAlbum
+                    onNavigateToAlbum = onNavigateToAlbum,
+                    genreKey = genreName,
+                    useHeroMorph = useHeroMorph,
+                    hiddenHeroItemIds = hiddenHeroItemIds,
+                    isHeroInteractive = isHeroInteractive,
+                    onOpenHeroDetails = onOpenHeroDetails,
                 )
             }
         }
@@ -138,7 +151,12 @@ fun GenreHubScreenContent(
             item {
                 GenreFeaturedArtistsSection(
                     artists = genreArtists.take(15),
-                    onNavigateToArtist = onNavigateToArtist
+                    onNavigateToArtist = onNavigateToArtist,
+                    genreKey = genreName,
+                    useHeroMorph = useHeroMorph,
+                    hiddenHeroItemIds = hiddenHeroItemIds,
+                    isHeroInteractive = isHeroInteractive,
+                    onOpenHeroDetails = onOpenHeroDetails,
                 )
             }
         }
@@ -251,7 +269,12 @@ fun GenreTopTracksSection(
 @Composable
 fun GenreEssentialAlbumsSection(
     albums: List<Album>,
-    onNavigateToAlbum: (String) -> Unit = {}
+    onNavigateToAlbum: (String) -> Unit = {},
+    genreKey: String = "",
+    useHeroMorph: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
 ) {
     Column {
         Text(
@@ -264,18 +287,40 @@ fun GenreEssentialAlbumsSection(
         
         LazyRow(
             modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
+            userScrollEnabled = isHeroInteractive,
             contentPadding = PaddingValues(horizontal = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             items(albums.size) { index ->
                 val album = albums[index]
                 val fallbackImage = R.drawable.ic_default_artwork
+                val heroId = "genre:$genreKey:album:${album.id}"
+                if (useHeroMorph) PreloadImmersivePalette(album.artworkUri)
                 AlbumResultItem(
                     title = album.title,
                     year = album.artist,
                     imageUrl = album.artworkUri ?: fallbackImage,
                     modifier = Modifier.width(140.dp),
-                    onClick = { onNavigateToAlbum(album.id) }
+                    onClick = { onNavigateToAlbum(album.id) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Album,
+                                    targetId = album.id,
+                                    previewTitle = album.title,
+                                    previewArtworkUri = album.artworkUri,
+                                    previewFallbackResId = if (album.artworkUri == null) fallbackImage else null,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds,
+                                )
+                            )
+                        }
+                    } else null,
                 )
             }
         }
@@ -285,7 +330,12 @@ fun GenreEssentialAlbumsSection(
 @Composable
 fun GenreFeaturedArtistsSection(
     artists: List<Artist>,
-    onNavigateToArtist: (String) -> Unit = {}
+    onNavigateToArtist: (String) -> Unit = {},
+    genreKey: String = "",
+    useHeroMorph: Boolean = false,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null,
 ) {
     Column {
         Text(
@@ -298,17 +348,39 @@ fun GenreFeaturedArtistsSection(
         
         LazyRow(
             modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
+            userScrollEnabled = isHeroInteractive,
             contentPadding = PaddingValues(horizontal = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             items(artists.size) { index ->
                 val artist = artists[index]
                 val fallbackImage = R.drawable.ic_default_artwork
+                val heroId = "genre:$genreKey:artist:${artist.id}"
+                if (useHeroMorph) PreloadImmersivePalette(artist.photoUri)
                 ArtistResultItem(
                     name = artist.name,
                     imageUrl = artist.photoUri ?: fallbackImage,
                     modifier = Modifier.width(100.dp),
-                    onClick = { onNavigateToArtist(artist.name) }
+                    onClick = { onNavigateToArtist(artist.name) },
+                    isHeroHidden = heroId in hiddenHeroItemIds,
+                    interactionEnabled = isHeroInteractive,
+                    onHeroClick = if (useHeroMorph) {
+                        { bounds, visibleBounds, cornerPx ->
+                            onOpenHeroDetails?.invoke(
+                                LibraryHeroSelection(
+                                    itemId = heroId,
+                                    kind = LibraryHeroKind.Artist,
+                                    targetId = artist.name,
+                                    previewTitle = artist.name,
+                                    previewArtworkUri = artist.photoUri,
+                                    previewFallbackResId = if (artist.photoUri == null) fallbackImage else null,
+                                    sourceBounds = bounds,
+                                    sourceCornerRadiusPx = cornerPx,
+                                    sourceVisibleBounds = visibleBounds,
+                                )
+                            )
+                        }
+                    } else null,
                 )
             }
         }

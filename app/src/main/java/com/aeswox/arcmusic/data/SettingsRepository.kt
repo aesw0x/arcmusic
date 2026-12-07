@@ -126,7 +126,7 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     private val IMMERSIVE_MODE_ENABLED_KEY = booleanPreferencesKey("immersive_mode_enabled")
 
     val immersiveModeEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[IMMERSIVE_MODE_ENABLED_KEY] ?: false
+        preferences[IMMERSIVE_MODE_ENABLED_KEY] ?: true
     }
 
     suspend fun setImmersiveModeEnabled(enabled: Boolean) {

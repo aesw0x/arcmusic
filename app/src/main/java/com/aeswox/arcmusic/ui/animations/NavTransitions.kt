@@ -194,4 +194,34 @@ object NavTransitions {
                     targetScale = 0.92f,
                     animationSpec = tween(ENTER_DURATION, easing = SmoothEase)
                 )
+
+    // ── ARC PRISM (bloom from hero / stats archive) ───────────────────────────────
+
+    val PrismEnter: EnterTransition
+        get() = fadeIn(tween(420, easing = SmoothEase)) +
+                scaleIn(
+                    initialScale = 0.88f,
+                    animationSpec = tween(560, easing = SmoothEase)
+                )
+
+    val PrismExit: ExitTransition
+        get() = fadeOut(tween(340, easing = ExitEase)) +
+                scaleOut(
+                    targetScale = 0.96f,
+                    animationSpec = tween(420, easing = SmoothEase)
+                )
+
+    val PrismPopEnter: EnterTransition
+        get() = fadeIn(tween(420, easing = SmoothEase)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = tween(480, easing = SmoothEase)
+                )
+
+    val PrismPopExit: ExitTransition
+        get() = fadeOut(tween(360, easing = ExitEase)) +
+                scaleOut(
+                    targetScale = 0.88f,
+                    animationSpec = tween(440, easing = SmoothEase)
+                )
 }

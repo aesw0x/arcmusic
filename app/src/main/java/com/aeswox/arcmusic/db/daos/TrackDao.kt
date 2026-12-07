@@ -105,7 +105,7 @@ interface TrackDao {
     @Query("UPDATE tracks SET durationMs = :durationMs, sampleRate = :sampleRate, bitDepth = :bitDepth, bitrate = :bitrate, codec = :codec, year = COALESCE(:year, year), composer = COALESCE(:composer, composer), trackNumber = COALESCE(:trackNumber, trackNumber), discNumber = COALESCE(:discNumber, discNumber), hasLyrics = :hasLyrics, isExplicit = :isExplicit WHERE id = :trackId")
     suspend fun updateTrackDeepMetadata(trackId: String, durationMs: Long, sampleRate: Int?, bitDepth: Int?, bitrate: Int?, codec: String?, year: Int?, composer: String?, trackNumber: Int?, discNumber: Int?, hasLyrics: Boolean, isExplicit: Boolean)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @androidx.room.Upsert
     suspend fun insertTracks(tracks: List<Track>)
     
     @androidx.room.Update
@@ -122,7 +122,7 @@ interface TrackDao {
 
     @Query("""
         SELECT tracks.* FROM tracks
-        INNER JOIN tracks_fts ON tracks_fts.docid = tracks.id
+        INNER JOIN tracks_fts ON tracks_fts.docid = tracks.rowid
         WHERE tracks_fts MATCH :matchQuery
         LIMIT 50
     """)

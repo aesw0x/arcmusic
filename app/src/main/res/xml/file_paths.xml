@@ -2,6 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="shared_m3u" path="shared_m3u/" />
     <cache-path name="cache_files" path="." />
-    <files-path name="scan_logs" path="." />
+    <files-path name="scan_logs" path="logs/" />
     <external-path name="external_files" path="." />
 </paths>

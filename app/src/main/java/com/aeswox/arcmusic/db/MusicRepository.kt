@@ -17,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import com.aeswox.arcmusic.utils.ArtistUtils
@@ -46,6 +47,7 @@ class MusicRepository(
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     
     private val inFlightGapsFetches = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Triple<List<com.aeswox.arcmusic.MissingContentItem>, List<com.aeswox.arcmusic.MissingContentItem>, List<com.aeswox.arcmusic.MissingContentItem>>?>>()
+    private val fetchMissingArtworkMutex = Mutex()
     private var lastFmApiKeyCache: String? = null
     
     // Extracted to avoid severe reflection penalty in loops
@@ -172,7 +174,7 @@ class MusicRepository(
             val staleIds = dbIds - mediaStoreIds
             if (staleIds.isNotEmpty()) {
                 staleIds.chunked(500).forEach { batch ->
-                    batch.forEach { id -> trackDao.deleteTrackById(id) }
+                    trackDao.deleteTracks(batch)
                 }
             }
         }
@@ -287,7 +289,7 @@ class MusicRepository(
                 artist     = it.albumArtist,
                 year       = 0,
                 artworkUri = existing?.artworkUri ?: it.artworkUri,
-                trackCount = filteredTracks.count { t -> t.album == it.album },
+                trackCount = albumTrackCounts[it.album] ?: 0,
                 isFavorite = existing?.isFavorite ?: false
             )
         }
@@ -651,7 +653,7 @@ class MusicRepository(
             android.util.Log.i("MusicRepository", "Cache stale for ${currentArtist.name}, re-fetching")
         }
 
-        val deferred = inFlightGapsFetches.getOrPut(currentArtist.id) {
+        val deferred = inFlightGapsFetches.computeIfAbsent(currentArtist.id) {
             backgroundScope.async {
                 try {
                     val localAlbumObjects = albumDao.getAllAlbums().first().filter { a ->
@@ -722,14 +724,17 @@ class MusicRepository(
     fun getPlaylistsContainingTracks(trackIds: List<String>): Flow<List<String>> = playlistDao.getPlaylistsContainingTracks(trackIds)
 
     suspend fun deletePlaylists(playlistTitles: List<String>) = withContext(Dispatchers.IO) {
-        val playlists = playlistDao.getPlaylistsByNames(playlistTitles)
+        val playlists = playlistDao.getRawPlaylistsByNames(playlistTitles)
+        val coversDirCanonical = runCatching {
+            java.io.File(context.filesDir, "playlist_covers").canonicalPath + java.io.File.separator
+        }.getOrNull()
         playlists.forEach { playlist ->
             val uriStr = playlist.coverArtUri
-            if (uriStr != null && uriStr.startsWith("file://")) {
+            if (uriStr != null && uriStr.startsWith("file://") && coversDirCanonical != null) {
                 try {
                     val uri = java.net.URI(uriStr)
                     val file = java.io.File(uri)
-                    if (file.exists()) {
+                    if (file.canonicalPath.startsWith(coversDirCanonical) && file.exists()) {
                         file.delete()
                     }
                 } catch (e: Exception) {
@@ -740,8 +745,18 @@ class MusicRepository(
         playlistDao.deletePlaylists(playlistTitles)
     }
 
-    suspend fun createPlaylist(name: String, description: String?, coverArtUri: String?, trackIds: List<String>) = withContext(Dispatchers.IO) {
-        val playlistId = java.util.UUID.randomUUID().toString()
+    suspend fun getRawPlaylistByName(playlistName: String): Playlist? = withContext(Dispatchers.IO) {
+        playlistDao.getRawPlaylistByName(playlistName)
+    }
+
+    suspend fun createPlaylist(
+        name: String,
+        description: String?,
+        coverArtUri: String?,
+        trackIds: List<String>,
+        idOverride: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val playlistId = idOverride ?: java.util.UUID.randomUUID().toString()
         val playlist = Playlist(
             id = playlistId,
             name = name,
@@ -782,6 +797,20 @@ class MusicRepository(
         playlistDao.insertPlaylistTracks(playlistTracks)
     }
 
+    suspend fun replacePlaylistTracks(playlistId: String, trackIds: List<String>) = withContext(Dispatchers.IO) {
+        playlistDao.deleteTracksForPlaylist(playlistId)
+        val playlistTracks = trackIds.distinct().mapIndexed { index, trackId ->
+            PlaylistTrack(
+                playlistId = playlistId,
+                trackId = trackId,
+                position = index
+            )
+        }
+        if (playlistTracks.isNotEmpty()) {
+            playlistDao.insertPlaylistTracks(playlistTracks)
+        }
+    }
+
     suspend fun getEac3Track(): Track? {
         return trackDao.getEac3Track()
     }
@@ -799,6 +828,8 @@ class MusicRepository(
     }
 
     suspend fun fetchMissingArtwork() = withContext(Dispatchers.IO) {
+        if (!fetchMissingArtworkMutex.tryLock()) return@withContext
+        try {
         // Fetch missing artist photos
         val artists = artistDao.getAllArtists().first()
         for (artist in artists) {
@@ -857,6 +888,9 @@ class MusicRepository(
                 trackDao.updateExplicitStatus(track.id, isExplicit)
             }
             delay(800)
+        }
+        } finally {
+            fetchMissingArtworkMutex.unlock()
         }
     }
     fun searchTracks(query: String): Flow<List<Track>> = trackDao.searchTracks(query)
@@ -1139,14 +1173,15 @@ class MusicRepository(
                 }
             } else {
                 var itunesMatched = false
+                var itunesConn: java.net.HttpURLConnection? = null
                 try {
                     val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
-                    val itunesUrl = "https://itunes.apple.com/search?term=\$encodedQuery&entity=song&limit=1"
-                    val urlConnection = java.net.URL(itunesUrl).openConnection() as java.net.HttpURLConnection
-                    urlConnection.requestMethod = "GET"
-                    urlConnection.connectTimeout = 5000
-                    urlConnection.readTimeout = 5000
-                    val itunesResponse = urlConnection.inputStream.bufferedReader().use { it.readText() }
+                    val itunesUrl = "https://itunes.apple.com/search?term=$encodedQuery&entity=song&limit=1"
+                    itunesConn = java.net.URL(itunesUrl).openConnection() as java.net.HttpURLConnection
+                    itunesConn.requestMethod = "GET"
+                    itunesConn.connectTimeout = 5000
+                    itunesConn.readTimeout = 5000
+                    val itunesResponse = itunesConn.inputStream.bufferedReader().use { it.readText() }
                     val jsonResponse = org.json.JSONObject(itunesResponse)
                     val results = jsonResponse.optJSONArray("results")
                     if (results != null && results.length() > 0) {
@@ -1159,24 +1194,28 @@ class MusicRepository(
                         newYear = match.optString("releaseDate", "").substringBefore("-").toIntOrNull()
                         itunesMatched = true
                     }
-                } catch (e: Exception) { }
+                } catch (e: Exception) {
+                } finally {
+                    itunesConn?.disconnect()
+                }
 
                 var lastFmMatched = false
                 if (!itunesMatched && !lastFmApiKey.isNullOrBlank()) {
+                    var lfmConn: java.net.HttpURLConnection? = null
                     try {
                         val encodedTrack = java.net.URLEncoder.encode(queryTitle, "UTF-8")
                         val encodedArtist = java.net.URLEncoder.encode(queryArtist, "UTF-8")
                         val lfmUrl = if (queryArtist.isNotBlank()) {
-                            "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&track=\$encodedTrack&artist=\$encodedArtist&api_key=\$lastFmApiKey&format=json"
+                            "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&track=$encodedTrack&artist=$encodedArtist&api_key=$lastFmApiKey&format=json"
                         } else {
-                            "https://ws.audioscrobbler.com/2.0/?method=track.search&track=\$encodedTrack&api_key=\$lastFmApiKey&format=json&limit=1"
+                            "https://ws.audioscrobbler.com/2.0/?method=track.search&track=$encodedTrack&api_key=$lastFmApiKey&format=json&limit=1"
                         }
                         
-                        val urlConnection = java.net.URL(lfmUrl).openConnection() as java.net.HttpURLConnection
-                        urlConnection.requestMethod = "GET"
-                        urlConnection.connectTimeout = 5000
-                        urlConnection.readTimeout = 5000
-                        val lfmResponse = urlConnection.inputStream.bufferedReader().use { it.readText() }
+                        lfmConn = java.net.URL(lfmUrl).openConnection() as java.net.HttpURLConnection
+                        lfmConn.requestMethod = "GET"
+                        lfmConn.connectTimeout = 5000
+                        lfmConn.readTimeout = 5000
+                        val lfmResponse = lfmConn.inputStream.bufferedReader().use { it.readText() }
                         val jsonResponse = org.json.JSONObject(lfmResponse)
                         
                         if (queryArtist.isNotBlank()) {
@@ -1200,11 +1239,14 @@ class MusicRepository(
                                 lastFmMatched = true
                             }
                         }
-                    } catch (e: Exception) { }
+                    } catch (e: Exception) {
+                    } finally {
+                        lfmConn?.disconnect()
+                    }
                 }
 
                 if (!itunesMatched && !lastFmMatched) {
-                    return@withContext Result.failure(Exception("No match found for '\$query'"))
+                    return@withContext Result.failure(Exception("No match found for '$query'"))
                 }
             }
 

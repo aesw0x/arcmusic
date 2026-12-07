@@ -6,9 +6,8 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.aeswox.arcmusic.data.SettingsRepository
+import com.aeswox.arcmusic.ui.animations.HeroPainterCache
 import dagger.hilt.android.HiltAndroidApp
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -35,11 +34,20 @@ class ArcMusicApplication : Application(), ImageLoaderFactory {
         }
     }
 
-    override fun newImageLoader(): ImageLoader {
-        val cacheLimitMb = runBlocking {
-            settingsRepository.coilDiskCacheLimitMb.first()
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            HeroPainterCache.clear()
         }
-        
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        HeroPainterCache.clear()
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        val defaultCacheLimitMb = 250L
         return ImageLoader.Builder(this)
             .crossfade(true)
             .respectCacheHeaders(false)
@@ -54,7 +62,7 @@ class ArcMusicApplication : Application(), ImageLoaderFactory {
             .diskCache {
                 DiskCache.Builder()
                     .directory(this.cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(cacheLimitMb * 1024L * 1024L)
+                    .maxSizeBytes(defaultCacheLimitMb * 1024L * 1024L)
                     .build()
             }
             .build()

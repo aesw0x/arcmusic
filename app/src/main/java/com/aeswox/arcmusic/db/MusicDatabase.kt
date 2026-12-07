@@ -27,7 +27,7 @@ import com.aeswox.arcmusic.db.daos.*
         CachedNewSong::class,
         CachedTrending::class
     ], 
-    version = 25, 
+    version = 26, 
     exportSchema = false
 )
 abstract class MusicDatabase : RoomDatabase() {
@@ -266,7 +266,16 @@ abstract class MusicDatabase : RoomDatabase() {
                 
                 db.execSQL("DROP TABLE `tracks`")
                 db.execSQL("ALTER TABLE `tracks_new` RENAME TO `tracks`")
+                recreateTracksFtsTriggers(db)
             }
+        }
+
+        private fun recreateTracksFtsTriggers(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_tracks_fts_BEFORE_UPDATE` BEFORE UPDATE ON `tracks` BEGIN DELETE FROM `tracks_fts` WHERE `docid`=OLD.`rowid`; END")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_tracks_fts_BEFORE_DELETE` BEFORE DELETE ON `tracks` BEGIN DELETE FROM `tracks_fts` WHERE `docid`=OLD.`rowid`; END")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_tracks_fts_AFTER_UPDATE` AFTER UPDATE ON `tracks` BEGIN INSERT INTO `tracks_fts`(`docid`, `title`, `artist`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`artist`); END")
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_tracks_fts_AFTER_INSERT` AFTER INSERT ON `tracks` BEGIN INSERT INTO `tracks_fts`(`docid`, `title`, `artist`) VALUES (NEW.`rowid`, NEW.`title`, NEW.`artist`); END")
+            db.execSQL("INSERT INTO `tracks_fts`(`tracks_fts`) VALUES('rebuild')")
         }
 
         val MIGRATION_23_24 = object : Migration(23, 24) {
@@ -283,6 +292,12 @@ abstract class MusicDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                recreateTracksFtsTriggers(db)
+            }
+        }
+
         fun getDatabase(context: Context): MusicDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -295,9 +310,10 @@ abstract class MusicDatabase : RoomDatabase() {
                     MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12,
                     MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16,
                     MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, 
-                    MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25
+                    MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25,
+                    MIGRATION_25_26
                 )
-                .fallbackToDestructiveMigration()
+                .fallbackToDestructiveMigrationFrom(1, 2, 3)
                 .build()
                 INSTANCE = instance
                 instance

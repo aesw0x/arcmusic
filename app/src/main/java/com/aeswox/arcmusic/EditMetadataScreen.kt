@@ -110,8 +110,11 @@ fun EditMetadataScreen(
                             intent.data = android.net.Uri.parse("package:${context.packageName}")
                             manageStorageLauncher.launch(intent)
                         } catch (e: Exception) {
-                            val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                            manageStorageLauncher.launch(intent)
+                            try {
+                                val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                manageStorageLauncher.launch(intent)
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                 }) {
@@ -425,10 +428,19 @@ fun EditMetadataScreen(
                     Column(modifier = Modifier.padding(20.dp)) {
                         val codecText = track.codec?.uppercase() ?: "UNKNOWN"
                         val bitrateKbps = ((track.bitrate ?: 0) / 1000).coerceAtLeast(0)
-                        val fileSizeMB = try {
-                            val file = File(track.filePath)
-                            if (file.exists()) String.format("%.1f", file.length() / (1024f * 1024f)) else "0.0"
-                        } catch (e: Exception) { "0.0" }
+                        val fileSizeMB = remember(track.id, track.fileSizeBytes) {
+                            val bytes = if (track.fileSizeBytes > 0L) {
+                                track.fileSizeBytes
+                            } else {
+                                try {
+                                    val file = File(track.filePath)
+                                    if (file.exists()) file.length() else 0L
+                                } catch (_: Exception) {
+                                    0L
+                                }
+                            }
+                            if (bytes > 0L) String.format(java.util.Locale.US, "%.1f", bytes / (1024f * 1024f)) else "0.0"
+                        }
                         
                         TechnicalInfoRow(label = "Format", value = codecText)
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))

@@ -51,7 +51,8 @@ fun AddToPlaylistContent(
 
     val viewModel: MusicViewModel = hiltViewModel()
     val playlists by viewModel.libraryPlaylists.collectAsState()
-    val playlistsContainingTracks by viewModel.getPlaylistsContainingTracks(trackIds).collectAsState(initial = emptyList())
+    val playlistsContainingFlow = remember(trackIds) { viewModel.getPlaylistsContainingTracks(trackIds) }
+    val playlistsContainingTracks by playlistsContainingFlow.collectAsState(initial = emptyList())
     var isCreatingPlaylist by remember { mutableStateOf(false) }
     var playlistName by remember { mutableStateOf("") }
 

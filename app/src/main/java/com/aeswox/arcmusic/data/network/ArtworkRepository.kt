@@ -28,6 +28,9 @@ class ArtworkRepository @Inject constructor(
 ) {
     private val mbMutex = Mutex()
     private var lastMbRequestTime = 0L
+    private val engineMutex = Mutex()
+    private var cachedEngineKeys: Pair<String?, String?>? = null
+    private var cachedEngine: EnrichmentEngine? = null
 
     private suspend fun <T> withMusicBrainzRateLimit(block: suspend () -> T): T {
         return mbMutex.withLock {
@@ -105,22 +108,37 @@ class ArtworkRepository @Inject constructor(
      * A missing key is passed as null (not empty string). musicmeta's withDefaultProviders()
      * skips key-requiring providers entirely when no key is supplied, so this is always safe.
      */
+    private suspend fun getOrBuildEnrichmentEngine(lastFmKey: String?, fanartKey: String?): EnrichmentEngine {
+        val keys = lastFmKey to fanartKey
+        return engineMutex.withLock {
+            val existing = cachedEngine
+            if (existing != null && cachedEngineKeys == keys) {
+                existing
+            } else {
+                EnrichmentEngine.Builder()
+                    .contact("arcmusic/1.0 (https://github.com/aeswox/arcmusic)")
+                    .apiKeys(
+                        ApiKeyConfig(
+                            lastFmKey = lastFmKey,
+                            fanartTvProjectKey = fanartKey
+                        )
+                    )
+                    .withDefaultProviders()
+                    .build()
+                    .also {
+                        cachedEngine = it
+                        cachedEngineKeys = keys
+                    }
+            }
+        }
+    }
+
     private suspend fun fetchArtistImageViaMusicMeta(artistName: String): String? {
         return try {
             val lastFmKey = settingsRepository.lastFmApiKey.firstOrNull()?.takeIf { it.isNotBlank() }
             val fanartKey = settingsRepository.fanartTvApiKey.firstOrNull()?.takeIf { it.isNotBlank() }
             Log.d("ArtworkRepository", "musicmeta: lastFm=${lastFmKey != null}, fanart=${fanartKey != null} for $artistName")
-            val engine = EnrichmentEngine.Builder()
-                .contact("arcmusic/1.0 (https://github.com/aeswox/arcmusic)")
-                .apiKeys(
-                    ApiKeyConfig(
-                        lastFmKey = lastFmKey,
-                        fanartTvProjectKey = fanartKey
-                        // discogsPersonalToken / listenBrainzToken: no Settings field yet — omitted
-                    )
-                )
-                .withDefaultProviders()
-                .build()
+            val engine = getOrBuildEnrichmentEngine(lastFmKey, fanartKey)
             val profile = engine.artistProfile(artistName, types = setOf(EnrichmentType.ARTIST_PHOTO))
             val url = profile.photo?.url?.takeIf { it.isNotBlank() }
             if (url != null) {
@@ -200,14 +218,18 @@ class ArtworkRepository @Inject constructor(
     }
 
     suspend fun checkUrlExists(url: String): Boolean = withContext(Dispatchers.IO) {
+        var connection: java.net.HttpURLConnection? = null
         try {
-            val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             connection.requestMethod = "HEAD"
             connection.connectTimeout = 3000
             connection.readTimeout = 3000
-            connection.responseCode == 200 || connection.responseCode == 307
+            val code = connection.responseCode
+            code == 200 || code == 307
         } catch (e: Exception) {
             false
+        } finally {
+            connection?.disconnect()
         }
     }
 

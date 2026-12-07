@@ -1,5 +1,6 @@
 package com.aeswox.arcmusic.playback
 
+import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import kotlinx.coroutines.CoroutineScope
@@ -38,12 +39,17 @@ class SleepTimerManager(
             _pauseWhenSongEnd.value = true
             _triggerTime.value = -1L
         } else {
+            val durationMs = minute.coerceAtLeast(1).minutes.inWholeMilliseconds
+            val deadlineElapsed = SystemClock.elapsedRealtime() + durationMs
             _pauseWhenSongEnd.value = false
-            _triggerTime.value = System.currentTimeMillis() + minute.minutes.inWholeMilliseconds
+            _triggerTime.value = System.currentTimeMillis() + durationMs
             sleepTimerJob = scope.launch {
-                val delayTime = _triggerTime.value - System.currentTimeMillis()
-                if (delayTime > 0) {
-                    delay(delayTime)
+                while (true) {
+                    val remaining = deadlineElapsed - SystemClock.elapsedRealtime()
+                    if (remaining <= 0L) break
+                    // Keep displayed wall-clock target synced in case Doze paused handler uptime
+                    _triggerTime.value = System.currentTimeMillis() + remaining
+                    delay(minOf(remaining, 15_000L))
                 }
                 if (finishCurrentSong) {
                     // Let the track that is already playing finish, then pause before
@@ -62,12 +68,15 @@ class SleepTimerManager(
         val fadeDuration = 3000L
         val steps = 30
         val stepDelay = fadeDuration / steps
-        for (i in steps downTo 1) {
-            player.volume = initialVolume * (i.toFloat() / steps)
-            delay(stepDelay)
+        try {
+            for (i in steps downTo 1) {
+                player.volume = initialVolume * (i.toFloat() / steps)
+                delay(stepDelay)
+            }
+            player.pause()
+        } finally {
+            player.volume = initialVolume
         }
-        player.pause()
-        player.volume = initialVolume
     }
 
     fun clear() {
@@ -77,8 +86,16 @@ class SleepTimerManager(
         _triggerTime.value = -1L
     }
 
+    fun release() {
+        clear()
+        player.removeListener(this)
+    }
+
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-        if (_pauseWhenSongEnd.value && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+        if (_pauseWhenSongEnd.value &&
+            (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+        ) {
             _pauseWhenSongEnd.value = false
             player.pause()
         }

@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.aeswox.arcmusic.R
 import com.aeswox.arcmusic.data.SettingsRepository
 import com.aeswox.arcmusic.db.MediaScannerManager
@@ -18,7 +19,8 @@ import com.aeswox.arcmusic.db.ScanPhase
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import android.util.Log
@@ -42,7 +44,7 @@ class MediaScannerService : Service() {
     @Inject
     lateinit var scanLogger: ScanLogger
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     companion object {
         const val ACTION_SCAN = "com.aeswox.arcmusic.action.SCAN"
@@ -63,24 +65,39 @@ class MediaScannerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: return START_NOT_STICKY
-
         val notification = createNotification("Scanning Media Library...", 0, 0)
-        
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        )
 
+        val action = intent?.action
         when (action) {
             ACTION_SCAN -> performScan(null, incrementalOnly = false)
             ACTION_INCREMENTAL_SCAN -> performScan(null, incrementalOnly = true)
             ACTION_SCAN_TARGET -> performScan(intent.getStringExtra(EXTRA_TARGET_FOLDER), incrementalOnly = false)
             ACTION_REBUILD -> performRebuild()
+            else -> {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
 
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        serviceScope.cancel()
+        mediaScannerManager.updateProgress(isRunning = false, isCompleted = false)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     private fun performScan(targetFolder: String? = null, incrementalOnly: Boolean = false) {
@@ -91,7 +108,8 @@ class MediaScannerService : Service() {
             return
         }
         scanLogger.i("performScan() STARTED targetFolder=$targetFolder incrementalOnly=$incrementalOnly")
-        
+        mediaScannerManager.updateProgress(isRunning = true, phase = ScanPhase.FETCHING_MEDIASTORE)
+
         serviceScope.launch {
             // Defer scan if playback is active (user preference)
             val shouldDefer = settingsRepository.deferScanDuringPlayback.first()
@@ -100,7 +118,6 @@ class MediaScannerService : Service() {
                 kotlinx.coroutines.delay(30_000L)
             }
 
-            mediaScannerManager.updateProgress(isRunning = true, phase = ScanPhase.FETCHING_MEDIASTORE)
             try {
                 val minDurMs       = settingsRepository.minSongDurationSec.first() * 1000L
                 val minTracks      = settingsRepository.minTracksPerAlbum.first()
@@ -150,8 +167,8 @@ class MediaScannerService : Service() {
                 mediaScannerManager.updateProgress(isRunning = false, isCompleted = false)
                 scanLogger.e("performScan() FAILED: ${e.message}")
             } finally {
-                startService(Intent(this@MediaScannerService, MetadataEnrichmentService::class.java))
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { startService(Intent(this@MediaScannerService, MetadataEnrichmentService::class.java)) }
+                ServiceCompat.stopForeground(this@MediaScannerService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
@@ -159,9 +176,9 @@ class MediaScannerService : Service() {
 
     private fun performRebuild() {
         if (mediaScannerManager.scanProgress.value.isRunning) return
+        mediaScannerManager.updateProgress(isRunning = true, phase = ScanPhase.CLEARING_DATABASE)
 
         serviceScope.launch {
-            mediaScannerManager.updateProgress(isRunning = true, phase = ScanPhase.CLEARING_DATABASE)
             try {
                 val minDurMs       = settingsRepository.minSongDurationSec.first() * 1000L
                 val minTracks      = settingsRepository.minTracksPerAlbum.first()
@@ -198,8 +215,8 @@ class MediaScannerService : Service() {
                 mediaScannerManager.updateResult(null)
                 mediaScannerManager.updateProgress(isRunning = false, isCompleted = false)
             } finally {
-                startService(Intent(this@MediaScannerService, MetadataEnrichmentService::class.java))
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { startService(Intent(this@MediaScannerService, MetadataEnrichmentService::class.java)) }
+                ServiceCompat.stopForeground(this@MediaScannerService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }

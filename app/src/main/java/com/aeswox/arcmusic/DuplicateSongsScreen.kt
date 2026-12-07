@@ -93,7 +93,9 @@ fun DuplicateSongsScreen(
         if (selectedTracksToDelete.isEmpty() && duplicateGroups.isNotEmpty()) {
             duplicateGroups.forEach { group ->
                 // Find the worst track to delete (lowest bitrate/size)
-                val worstTrack = group.tracks.minByOrNull { (it.bitrate ?: 0) * 1000 + (it.fileSizeBytes) } ?: group.tracks.last()
+                val worstTrack = group.tracks.minByOrNull { (it.bitrate ?: 0) * 1000 + (it.fileSizeBytes) }
+                    ?: group.tracks.lastOrNull()
+                    ?: return@forEach
                 selectedTracksToDelete[group.id] = worstTrack.id
             }
         }

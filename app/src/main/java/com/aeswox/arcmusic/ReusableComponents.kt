@@ -24,6 +24,7 @@ import androidx.compose.animation.SharedTransitionScope.OverlayClip
 import com.aeswox.arcmusic.ui.animations.LocalJigglePhysicsSettings
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.animation.core.*
@@ -370,17 +371,23 @@ fun rememberImmersiveHeaderState(
     endReserve: androidx.compose.ui.unit.Dp = ImmersiveHeaderEndReserve
 ): ImmersiveHeaderState {
     val reservePx = with(LocalDensity.current) { endReserve.toPx() }
-    return derivedStateOf {
-        val heroHeight = immersiveHeroHeight(listState)
-        if (listState.firstVisibleItemIndex > 0 || heroHeight <= 0f) {
-            ImmersiveHeaderState(collapse = 1f, scrollOffsetPx = heroHeight)
-        } else {
-            val offset = listState.firstVisibleItemScrollOffset.toFloat().coerceIn(0f, heroHeight)
-            val travel = heroHeight - reservePx
-            ImmersiveHeaderState(
-                collapse = if (travel <= 0f) 0f else (offset / travel).coerceIn(0f, 1f),
-                scrollOffsetPx = offset
-            )
+    return remember(listState, reservePx) {
+        derivedStateOf {
+            val heroHeight = immersiveHeroHeight(listState)
+            when {
+                listState.firstVisibleItemIndex > 0 ->
+                    ImmersiveHeaderState(collapse = 1f, scrollOffsetPx = heroHeight)
+                heroHeight <= 0f ->
+                    ImmersiveHeaderState(collapse = 0f, scrollOffsetPx = 0f)
+                else -> {
+                    val offset = listState.firstVisibleItemScrollOffset.toFloat().coerceIn(0f, heroHeight)
+                    val travel = heroHeight - reservePx
+                    ImmersiveHeaderState(
+                        collapse = if (travel <= 0f) 0f else (offset / travel).coerceIn(0f, 1f),
+                        scrollOffsetPx = offset
+                    )
+                }
+            }
         }
     }.value
 }
@@ -464,9 +471,11 @@ fun rememberImmersiveHeaderSnap(
             .collect { farAway -> if (farAway) armed = true }
     }
 
-    return derivedStateOf {
-        val target = immersiveSnapOffsetPx(listState, reservePx)
-        enabled && target > 0f && immersiveHeroOffset(listState) >= target
+    return remember(listState, enabled, reservePx) {
+        derivedStateOf {
+            val target = immersiveSnapOffsetPx(listState, reservePx)
+            enabled && target > 0f && immersiveHeroOffset(listState) >= target
+        }
     }.value
 }
 
@@ -596,6 +605,11 @@ fun ImmersiveArtworkBackdrop(
     immersiveColor: Color,
     modifier: Modifier = Modifier,
     parallaxFactor: Float = 0.6f,
+    openFactor: () -> Float = { 1f },
+    isClosing: Boolean = false,
+    includeTopHeroScrim: Boolean = false,
+    heroCropOffsetY: () -> Float = { 0f },
+    bottomBlendAlpha: () -> Float = openFactor,
     artwork: @Composable () -> Unit
 ) {
     val header = rememberImmersiveHeaderState(listState)
@@ -604,21 +618,56 @@ fun ImmersiveArtworkBackdrop(
             .fillMaxWidth()
             .aspectRatio(1f)
             .graphicsLayer {
-                alpha = 1f - header.collapse
-                translationY = -header.scrollOffsetPx * parallaxFactor
+                alpha = if (isClosing) 1f else 1f - header.collapse
+                translationY = heroCropOffsetY() + if (isClosing) 0f else -header.scrollOffsetPx * parallaxFactor
             }
     ) {
         artwork()
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(260.dp)
-                .align(Alignment.BottomCenter)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(immersiveColor.copy(alpha = 0f), immersiveColor)
-                    )
-                )
+                .fillMaxSize()
+                .drawBehind {
+                    val factor = openFactor().coerceIn(0f, 1f)
+                    if (includeTopHeroScrim) {
+                        val rawBottom = bottomBlendAlpha().coerceIn(0f, 1f)
+                        val bottomBlend = rawBottom * rawBottom * (3f - 2f * rawBottom)
+                        if (bottomBlend > 0f) {
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.30f to Color.Transparent,
+                                        0.62f to immersiveColor.copy(alpha = 0.38f * bottomBlend),
+                                        0.85f to immersiveColor.copy(alpha = 0.82f * bottomBlend),
+                                        1.00f to immersiveColor.copy(alpha = bottomBlend),
+                                    ),
+                                )
+                            )
+                        }
+                        if (factor > 0f) {
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 0.58f * factor),
+                                        Color.Transparent,
+                                    ),
+                                    endY = size.height * 0.32f,
+                                )
+                            )
+                        }
+                    } else if (factor > 0f) {
+                        val bottomGradientStartY = (size.height - 260.dp.toPx()).coerceAtLeast(0f)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    immersiveColor.copy(alpha = 0f),
+                                    immersiveColor.copy(alpha = factor),
+                                ),
+                                startY = bottomGradientStartY,
+                                endY = size.height,
+                            )
+                        )
+                    }
+                }
         )
     }
 }
@@ -725,68 +774,77 @@ fun Modifier.glassEffect(
                 backdropScale = 0.5f
             )
         } else {
-            this.background(tintBase.copy(alpha = adjustedAlpha + 0.3f), shape)
+            this.background(tintBase.copy(alpha = (adjustedAlpha + 0.3f).coerceIn(0f, 1f)), shape)
         }
     } else {
         // Fallback to semi-transparent background for Android 11 and below
-        this.background(tintBase.copy(alpha = adjustedAlpha + 0.3f), shape)
+        this.background(tintBase.copy(alpha = (adjustedAlpha + 0.3f).coerceIn(0f, 1f)), shape)
     }
 }
 
 @Composable
 fun AnimatedGlowBackground(modifier: Modifier = Modifier, glowIntensity: Float, color: Color = Color(0xFF5E90A7)) {
+    if (glowIntensity <= 0.001f) {
+        Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+        return
+    }
+
+    val isOccluded by com.aeswox.arcmusic.ui.components.LocalAppOccludedByPlayer.current
+    val isForeground = rememberArcIsForeground()
+    val shouldAnimate = !isOccluded && isForeground
+
     val animatedColor by animateColorAsState(
         targetValue = color,
-        animationSpec = tween(durationMillis = 1000)
+        animationSpec = tween(durationMillis = 1000),
+        label = "glowColor"
     )
-    val infiniteTransition = rememberInfiniteTransition(label = "glowTransition")
-    val animatedAlpha by infiniteTransition.animateFloat(
-        initialValue = glowIntensity * 0.75f,
-        targetValue = glowIntensity,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4000, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "glowAlpha"
-    )
-    val animatedOffsetX by infiniteTransition.animateFloat(
-        initialValue = -30f,
-        targetValue = 30f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 6000, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "glowOffsetX"
-    )
-    val animatedOffsetY by infiniteTransition.animateFloat(
-        initialValue = -20f,
-        targetValue = 20f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 7500, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "glowOffsetY"
-    )
+
+    val phaseAlphaState = remember { mutableFloatStateOf(0.875f) }
+    val offsetXState = remember { mutableFloatStateOf(0f) }
+    val offsetYState = remember { mutableFloatStateOf(0f) }
+    val accumulatedNanosState = remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(shouldAnimate) {
+        if (!shouldAnimate) return@LaunchedEffect
+        var lastFrameNanos = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { frameNanos ->
+                val dt = (frameNanos - lastFrameNanos).coerceIn(0L, 100_000_000L)
+                lastFrameNanos = frameNanos
+                val totalNanos = accumulatedNanosState.longValue + dt
+                accumulatedNanosState.longValue = totalNanos
+                val t = totalNanos / 1_000_000_000f
+                val twoPi = (2.0 * Math.PI).toFloat()
+                phaseAlphaState.floatValue = 0.75f + 0.25f * ((1f - kotlin.math.cos(t * (twoPi / 8f))) * 0.5f)
+                offsetXState.floatValue = -30f * kotlin.math.cos(t * (twoPi / 12f))
+                offsetYState.floatValue = -20f * kotlin.math.cos(t * (twoPi / 15f))
+            }
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
-                .offset(x = animatedOffsetX.dp, y = animatedOffsetY.dp)
                 .size(1000.dp)
                 .graphicsLayer {
+                    translationX = offsetXState.floatValue.dp.toPx()
+                    translationY = offsetYState.floatValue.dp.toPx()
+                    alpha = (glowIntensity * phaseAlphaState.floatValue).coerceIn(0f, 1f)
                     scaleX = 1.2f
                     scaleY = 1.8f
                 }
-                .background(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            animatedColor.copy(alpha = animatedAlpha),
-                            animatedColor.copy(alpha = animatedAlpha * 0.6f),
-                            animatedColor.copy(alpha = 0f)
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                animatedColor,
+                                animatedColor.copy(alpha = 0.6f),
+                                Color.Transparent
+                            )
                         )
-                    ),
-                    shape = CircleShape
-                )
+                    )
+                }
         )
     }
 }
@@ -891,7 +949,7 @@ fun MiniPlayer(
             .fillMaxWidth()
             .height(76.dp)
             .then(if (applyShapeAndBackground) Modifier.clip(RoundedCornerShape(AppCornerRadius)).glassEffect(hazeState, tintTransparency, noiseFactor, tintOverride = glassTint, tintAlphaOverride = glassAlpha) else Modifier)
-            .jellyClick(scaleDownTo = 0.92f, onClick = {
+            .jellyClick(scaleDownTo = 0.92f, showRipple = false, onClick = {
                 com.aeswox.arcmusic.ui.haptics.AppHaptics.click()
                 onClick()
             })
@@ -1184,16 +1242,20 @@ fun ReorderableDragHandle(
     onVerticalDrag: (change: androidx.compose.ui.input.pointer.PointerInputChange, dragAmount: Float) -> Unit,
     tint: Color = MaterialTheme.colorScheme.onSurfaceVariant
 ) {
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+    val currentOnVerticalDrag by rememberUpdatedState(onVerticalDrag)
     Icon(
         imageVector = Icons.Default.DragHandle, 
         contentDescription = "Reorder",
         tint = tint,
         modifier = modifier.pointerInput(Unit) {
             detectVerticalDragGestures(
-                onDragStart = { _ -> onDragStart() },
-                onDragEnd = onDragEnd,
-                onDragCancel = onDragCancel,
-                onVerticalDrag = onVerticalDrag
+                onDragStart = { _ -> currentOnDragStart() },
+                onDragEnd = { currentOnDragEnd() },
+                onDragCancel = { currentOnDragCancel() },
+                onVerticalDrag = { change, dragAmount -> currentOnVerticalDrag(change, dragAmount) }
             )
         }
     )

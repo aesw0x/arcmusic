@@ -6,7 +6,8 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
-import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /** Routes Media3 audio to a connected USB output using Android's supported audio-device API. */
 @Singleton
+@OptIn(UnstableApi::class)
 class UsbDacOutputManager @Inject constructor(
     @ApplicationContext context: Context
 ) {
@@ -23,7 +25,8 @@ class UsbDacOutputManager @Inject constructor(
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var audioSink: AudioSink? = null
+    private var player: ExoPlayer? = null
+    private var lastAppliedDeviceId: Int? = null
     private var enabled = false
     private var registered = false
 
@@ -35,35 +38,63 @@ class UsbDacOutputManager @Inject constructor(
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateRoute()
     }
 
-    fun register() {
-        if (registered) return
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun applyPreferredDevice(targetPlayer: ExoPlayer, device: AudioDeviceInfo?) {
+        val targetDeviceId = device?.id
+        if (targetDeviceId == lastAppliedDeviceId) return
+        lastAppliedDeviceId = targetDeviceId
+
+        val appLooper = targetPlayer.applicationLooper
+        if (Looper.myLooper() == appLooper) {
+            targetPlayer.setPreferredAudioDevice(device)
+        } else {
+            Handler(appLooper).post {
+                if (player === targetPlayer) {
+                    targetPlayer.setPreferredAudioDevice(device)
+                }
+            }
+        }
+    }
+
+    fun register() = runOnMain {
+        if (registered) return@runOnMain
         audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
         registered = true
         updateRoute()
     }
 
-    fun unregister() {
-        if (!registered) return
+    fun unregister() = runOnMain {
+        if (!registered) return@runOnMain
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         registered = false
-        audioSink?.setPreferredDevice(null)
-        audioSink = null
+        player?.let { applyPreferredDevice(it, null) }
+        player = null
+        lastAppliedDeviceId = null
         _state.value = State.DISABLED
     }
 
-    fun setEnabled(value: Boolean) {
+    fun setEnabled(value: Boolean) = runOnMain {
         enabled = value
         updateRoute()
     }
 
-    fun attachSink(sink: AudioSink) {
-        audioSink = sink
+    fun attachPlayer(exoPlayer: ExoPlayer) = runOnMain {
+        player = exoPlayer
+        lastAppliedDeviceId = null
         updateRoute()
     }
 
-    fun detachSink() {
-        audioSink?.setPreferredDevice(null)
-        audioSink = null
+    fun detachPlayer() = runOnMain {
+        player?.let { applyPreferredDevice(it, null) }
+        player = null
+        lastAppliedDeviceId = null
         updateRoute()
     }
 
@@ -78,7 +109,7 @@ class UsbDacOutputManager @Inject constructor(
             null
         }
 
-        audioSink?.setPreferredDevice(device)
+        player?.let { applyPreferredDevice(it, device) }
         _state.value = when {
             !enabled -> State.DISABLED
             device != null -> State.CONNECTED

@@ -4,8 +4,8 @@ import android.content.Context
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -14,7 +14,7 @@ import javax.inject.Singleton
  * Writes ARC_SCAN_DIAG lines to both [android.util.Log] and an in-app
  * file so the user can export them without needing ADB.
  *
- * Log file: <filesDir>/arc_scan_diag.log
+ * Log file: <filesDir>/logs/arc_scan_diag.log
  * Max size: 2 MB — rotated automatically when exceeded.
  */
 @Singleton
@@ -22,12 +22,14 @@ class ScanLogger @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     // Named 'diagFile' to avoid JVM clash with the public fun getLogFile().
-    private val diagFile: File get() = File(context.filesDir, "arc_scan_diag.log")
+    private val diagFile: File
+        get() = File(File(context.filesDir, "logs").apply { mkdirs() }, "arc_scan_diag.log")
 
-    private val dateFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.US)
 
-    private fun timestamp() = dateFmt.format(Date())
+    private fun timestamp(): String = LocalTime.now().format(timeFormatter)
 
+    @Synchronized
     private fun write(level: String, message: String) {
         try {
             val f = diagFile
@@ -45,6 +47,7 @@ class ScanLogger @Inject constructor(
     fun e(message: String) { Log.e(TAG, message); write("E", message) }
 
     /** Deletes the log file entirely and writes a marker entry. */
+    @Synchronized
     fun clear() {
         try { diagFile.delete() } catch (_: Exception) {}
         i("--- Log cleared by user ---")
@@ -54,6 +57,7 @@ class ScanLogger @Inject constructor(
      * Returns the log [File] for sharing via FileProvider.
      * Returns null if the file doesn't exist or is empty.
      */
+    @Synchronized
     fun getLogFile(): File? {
         val f = diagFile
         return if (f.exists() && f.length() > 0) f else null

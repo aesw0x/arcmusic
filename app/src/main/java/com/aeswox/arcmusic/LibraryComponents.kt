@@ -56,12 +56,16 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.draw.scale
+import com.aeswox.arcmusic.ui.animations.LibraryHeroKind
+import com.aeswox.arcmusic.ui.animations.LibraryHeroSelection
 import com.aeswox.arcmusic.ui.animations.physicsBounceOverscroll
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreenContent(modifier: Modifier = Modifier, bottomPadding: androidx.compose.ui.unit.Dp, onNavigateToAlbumDetails: (String) -> Unit = {}, onNavigateToPlaylistDetails: (String) -> Unit = {}, onNavigateToArtistDetails: (String) -> Unit = {}, onNavigateToShare: (String, String) -> Unit = { _, _ -> }, onSelectionModeChange: (Boolean) -> Unit = {}, onCreatePlaylistClick: () -> Unit = {}) {
+fun LibraryScreenContent(modifier: Modifier = Modifier, bottomPadding: androidx.compose.ui.unit.Dp, onNavigateToAlbumDetails: (String) -> Unit = {}, onNavigateToPlaylistDetails: (String) -> Unit = {}, onNavigateToArtistDetails: (String) -> Unit = {}, onNavigateToShare: (String, String) -> Unit = { _, _ -> }, onSelectionModeChange: (Boolean) -> Unit = {}, onCreatePlaylistClick: () -> Unit = {}, hiddenHeroItemIds: Set<String> = emptySet(), isHeroInteractive: Boolean = true, onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null) {
     val viewModel: MusicViewModel = hiltViewModel()
+    val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val useHeroMorph = immersiveMode && onOpenHeroDetails != null
     val libraryTracks by viewModel.libraryTracks.collectAsState()
     val libraryAlbums by viewModel.libraryAlbums.collectAsState()
     val libraryArtists by viewModel.libraryArtists.collectAsState()
@@ -224,7 +228,10 @@ fun LibraryScreenContent(modifier: Modifier = Modifier, bottomPadding: androidx.
                         pagerState.animateScrollToPage(tracksIndex)
                     }
                 }
-            }
+            },
+            hiddenHeroItemIds = hiddenHeroItemIds,
+            isHeroInteractive = isHeroInteractive,
+            onOpenHeroDetails = onOpenHeroDetails
         )
     }
 
@@ -455,10 +462,14 @@ fun LibraryPagerContent(
     onExploreClick: () -> Unit = {},
     deleteTrigger: Int = 0,
     renameTrigger: Int = 0,
-    onRenameComplete: (String) -> Unit = {}
+    onRenameComplete: (String) -> Unit = {},
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
 ) {
     androidx.compose.foundation.pager.HorizontalPager(
         state = pagerState,
+        userScrollEnabled = isHeroInteractive,
         modifier = modifier
     ) { page ->
         val currentTab = tabs.getOrNull(page) ?: ""
@@ -477,7 +488,10 @@ fun LibraryPagerContent(
             onExploreClick = onExploreClick,
             deleteTrigger = if (currentTab == tabs.getOrNull(pagerState.currentPage)) deleteTrigger else 0,
             renameTrigger = if (currentTab == tabs.getOrNull(pagerState.currentPage)) renameTrigger else 0,
-            onRenameComplete = onRenameComplete
+            onRenameComplete = onRenameComplete,
+            hiddenHeroItemIds = hiddenHeroItemIds,
+            isHeroInteractive = isHeroInteractive,
+            onOpenHeroDetails = onOpenHeroDetails
         )
     }
 }
@@ -566,20 +580,25 @@ fun LibraryMainSection(
     deleteTrigger: Int = 0,
     renameTrigger: Int = 0,
     onRenameComplete: (String) -> Unit = {},
-    bottomPadding: androidx.compose.ui.unit.Dp = 100.dp
+    bottomPadding: androidx.compose.ui.unit.Dp = 100.dp,
+    hiddenHeroItemIds: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenHeroDetails: ((LibraryHeroSelection) -> Unit)? = null
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { context.getSharedPreferences("LibraryPrefs", android.content.Context.MODE_PRIVATE) }
 
     var sortExpanded by remember { mutableStateOf(false) }
     val isSelectionMode = selectedItems.isNotEmpty()
-    var sortOption by remember { mutableStateOf(prefs.getString("${tabName}_sortOption", "Date added") ?: "Date added") }
-    var sortOrder by remember { mutableStateOf(prefs.getString("${tabName}_sortOrder", "Descending") ?: "Descending") }
+    var sortOption by remember(tabName) { mutableStateOf(prefs.getString("${tabName}_sortOption", "Date added") ?: "Date added") }
+    var sortOrder by remember(tabName) { mutableStateOf(prefs.getString("${tabName}_sortOrder", "Descending") ?: "Descending") }
     val isGridView = tabName != "Tracks"
     
-    androidx.compose.runtime.LaunchedEffect(sortOption) { prefs.edit().putString("${tabName}_sortOption", sortOption).apply() }
-    androidx.compose.runtime.LaunchedEffect(sortOrder) { prefs.edit().putString("${tabName}_sortOrder", sortOrder).apply() }
+    androidx.compose.runtime.LaunchedEffect(tabName, sortOption) { prefs.edit().putString("${tabName}_sortOption", sortOption).apply() }
+    androidx.compose.runtime.LaunchedEffect(tabName, sortOrder) { prefs.edit().putString("${tabName}_sortOrder", sortOrder).apply() }
     val viewModel: MusicViewModel = hiltViewModel()
+    val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
+    val useHeroMorph = immersiveMode && onOpenHeroDetails != null
     
     val playlistEntities by viewModel.libraryPlaylists.collectAsState()
     val playlists = remember(playlistEntities) { playlistEntities.map { LibraryUiItem(it.id, it.name, "Playlist", it.coverArtUri) }.toMutableStateList() }
@@ -655,11 +674,16 @@ fun LibraryMainSection(
                         Button(
                             onClick = {
                                 val selectedId = selectedItems.firstOrNull()?.removePrefix("playlist_")
-                                if (selectedId != null && renameText.isNotBlank()) {
+                                val trimmedName = renameText.trim()
+                                if (selectedId != null && trimmedName.isNotBlank()) {
+                                    val targetPlaylist = playlistEntities.find { it.id == selectedId }
+                                    if (targetPlaylist != null) {
+                                        viewModel.renamePlaylist(targetPlaylist.name, trimmedName)
+                                    }
                                     val index = playlists.indexOfFirst { it.id == selectedId }
                                     if (index != -1) {
-                                        playlists[index] = playlists[index].copy(title = renameText)
-                                        onRenameComplete(renameText) // Keeping this as renameText is fine since it's just the new name
+                                        playlists[index] = playlists[index].copy(title = trimmedName)
+                                        onRenameComplete(trimmedName)
                                     }
                                 }
                                 showRenameDialog = false
@@ -919,6 +943,7 @@ fun LibraryMainSection(
         androidx.compose.foundation.lazy.LazyColumn(
             contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 24.dp, bottom = bottomPadding + 24.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
+            userScrollEnabled = isHeroInteractive,
             modifier = Modifier.physicsBounceOverscroll().fillMaxSize()
         ) {
             item {
@@ -1044,9 +1069,71 @@ fun LibraryMainSection(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
-                                AlbumResultItem(title = rowItems[0].title, year = rowItems[0].subtitle, imageUrl = rowItems[0].imageUrl ?: fallbackImage, modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("playlist_${rowItems[0].id}"), onLongClick = { onToggleSelection("playlist_${rowItems[0].id}") }, onClick = { if (isSelectionMode) onToggleSelection("playlist_${rowItems[0].id}") else onNavigateToPlaylistDetails(rowItems[0].title) })
+                                val first = rowItems[0]
+                                val firstHeroId = "library:$tabName:playlist:${first.id}"
+                                if (useHeroMorph) PreloadImmersivePalette(first.imageUrl)
+                                AlbumResultItem(
+                                    title = first.title,
+                                    year = first.subtitle,
+                                    imageUrl = first.imageUrl ?: fallbackImage,
+                                    modifier = Modifier.weight(1f),
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = selectedItems.contains("playlist_${first.id}"),
+                                    onLongClick = { onToggleSelection("playlist_${first.id}") },
+                                    onClick = { if (isSelectionMode) onToggleSelection("playlist_${first.id}") else onNavigateToPlaylistDetails(first.title) },
+                                    isHeroHidden = firstHeroId in hiddenHeroItemIds,
+                                    interactionEnabled = isHeroInteractive,
+                                    onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                        { bounds, visibleBounds, cornerPx ->
+                                            onOpenHeroDetails?.invoke(
+                                                LibraryHeroSelection(
+                                                    itemId = firstHeroId,
+                                                    kind = LibraryHeroKind.Playlist,
+                                                    targetId = first.title,
+                                                    previewTitle = first.title,
+                                                    previewArtworkUri = first.imageUrl,
+                                                    previewFallbackResId = if (first.imageUrl == null) fallbackImage else null,
+                                                    sourceBounds = bounds,
+                                                    sourceVisibleBounds = visibleBounds,
+                                                    sourceCornerRadiusPx = cornerPx
+                                                )
+                                            )
+                                        }
+                                    } else null
+                                )
                                 if (rowItems.size > 1) {
-                                    AlbumResultItem(title = rowItems[1].title, year = rowItems[1].subtitle, imageUrl = rowItems[1].imageUrl ?: fallbackImage, modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("playlist_${rowItems[1].id}"), onLongClick = { onToggleSelection("playlist_${rowItems[1].id}") }, onClick = { if (isSelectionMode) onToggleSelection("playlist_${rowItems[1].id}") else onNavigateToPlaylistDetails(rowItems[1].title) })
+                                    val second = rowItems[1]
+                                    val secondHeroId = "library:$tabName:playlist:${second.id}"
+                                    if (useHeroMorph) PreloadImmersivePalette(second.imageUrl)
+                                    AlbumResultItem(
+                                        title = second.title,
+                                        year = second.subtitle,
+                                        imageUrl = second.imageUrl ?: fallbackImage,
+                                        modifier = Modifier.weight(1f),
+                                        isSelectionMode = isSelectionMode,
+                                        isSelected = selectedItems.contains("playlist_${second.id}"),
+                                        onLongClick = { onToggleSelection("playlist_${second.id}") },
+                                        onClick = { if (isSelectionMode) onToggleSelection("playlist_${second.id}") else onNavigateToPlaylistDetails(second.title) },
+                                        isHeroHidden = secondHeroId in hiddenHeroItemIds,
+                                        interactionEnabled = isHeroInteractive,
+                                        onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                            { bounds, visibleBounds, cornerPx ->
+                                                onOpenHeroDetails?.invoke(
+                                                    LibraryHeroSelection(
+                                                        itemId = secondHeroId,
+                                                        kind = LibraryHeroKind.Playlist,
+                                                        targetId = second.title,
+                                                        previewTitle = second.title,
+                                                        previewArtworkUri = second.imageUrl,
+                                                        previewFallbackResId = if (second.imageUrl == null) fallbackImage else null,
+                                                        sourceBounds = bounds,
+                                                        sourceVisibleBounds = visibleBounds,
+                                                        sourceCornerRadiusPx = cornerPx
+                                                    )
+                                                )
+                                            }
+                                        } else null
+                                    )
                                 } else {
                                     Spacer(modifier = Modifier.weight(1f))
                                 }
@@ -1055,6 +1142,8 @@ fun LibraryMainSection(
                     } else {
                         items(sortedPlaylists.size) { i ->
                             val p = sortedPlaylists[i]
+                            val heroId = "library:$tabName:playlist:${p.id}"
+                            if (useHeroMorph) PreloadImmersivePalette(p.imageUrl)
                             PlaylistResultItem(
                                 title = p.title, 
                                 subtitle = p.subtitle, 
@@ -1062,7 +1151,26 @@ fun LibraryMainSection(
                                 isSelectionMode = isSelectionMode,
                                 isSelected = selectedItems.contains("playlist_${p.id}"),
                                 onLongClick = { onToggleSelection("playlist_${p.id}") },
-                                onClick = { if (isSelectionMode) onToggleSelection("playlist_${p.id}") else onNavigateToPlaylistDetails(p.title) }
+                                onClick = { if (isSelectionMode) onToggleSelection("playlist_${p.id}") else onNavigateToPlaylistDetails(p.title) },
+                                isHeroHidden = heroId in hiddenHeroItemIds,
+                                interactionEnabled = isHeroInteractive,
+                                onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                    { bounds, visibleBounds, cornerPx ->
+                                        onOpenHeroDetails?.invoke(
+                                            LibraryHeroSelection(
+                                                itemId = heroId,
+                                                kind = LibraryHeroKind.Playlist,
+                                                targetId = p.title,
+                                                previewTitle = p.title,
+                                                previewArtworkUri = p.imageUrl,
+                                                previewFallbackResId = if (p.imageUrl == null) fallbackImage else null,
+                                                sourceBounds = bounds,
+                                                sourceVisibleBounds = visibleBounds,
+                                                sourceCornerRadiusPx = cornerPx
+                                            )
+                                        )
+                                    }
+                                } else null
                             )
                         }
                     }
@@ -1076,9 +1184,69 @@ fun LibraryMainSection(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            AlbumResultItem(title = rowItems[0].title, year = rowItems[0].subtitle, imageUrl = rowItems[0].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("album_${rowItems[0].id}"), onLongClick = { onToggleSelection("album_${rowItems[0].id}") }, onClick = { if (isSelectionMode) onToggleSelection("album_${rowItems[0].id}") else onNavigateToAlbumDetails(rowItems[0].title) })
+                            val first = rowItems[0]
+                            val firstHeroId = "library:$tabName:album:${first.id}"
+                            if (useHeroMorph) PreloadImmersivePalette(first.imageUrl)
+                            AlbumResultItem(
+                                title = first.title,
+                                year = first.subtitle,
+                                imageUrl = first.imageUrl ?: "",
+                                modifier = Modifier.weight(1f),
+                                isSelectionMode = isSelectionMode,
+                                isSelected = selectedItems.contains("album_${first.id}"),
+                                onLongClick = { onToggleSelection("album_${first.id}") },
+                                onClick = { if (isSelectionMode) onToggleSelection("album_${first.id}") else onNavigateToAlbumDetails(first.title) },
+                                isHeroHidden = firstHeroId in hiddenHeroItemIds,
+                                interactionEnabled = isHeroInteractive,
+                                onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                    { bounds, visibleBounds, cornerPx ->
+                                        onOpenHeroDetails?.invoke(
+                                            LibraryHeroSelection(
+                                                itemId = firstHeroId,
+                                                kind = LibraryHeroKind.Album,
+                                                targetId = first.title,
+                                                previewTitle = first.title,
+                                                previewArtworkUri = first.imageUrl,
+                                                sourceBounds = bounds,
+                                                sourceVisibleBounds = visibleBounds,
+                                                sourceCornerRadiusPx = cornerPx
+                                            )
+                                        )
+                                    }
+                                } else null
+                            )
                             if (rowItems.size > 1) {
-                                AlbumResultItem(title = rowItems[1].title, year = rowItems[1].subtitle, imageUrl = rowItems[1].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("album_${rowItems[1].id}"), onLongClick = { onToggleSelection("album_${rowItems[1].id}") }, onClick = { if (isSelectionMode) onToggleSelection("album_${rowItems[1].id}") else onNavigateToAlbumDetails(rowItems[1].title) })
+                                val second = rowItems[1]
+                                val secondHeroId = "library:$tabName:album:${second.id}"
+                                if (useHeroMorph) PreloadImmersivePalette(second.imageUrl)
+                                AlbumResultItem(
+                                    title = second.title,
+                                    year = second.subtitle,
+                                    imageUrl = second.imageUrl ?: "",
+                                    modifier = Modifier.weight(1f),
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = selectedItems.contains("album_${second.id}"),
+                                    onLongClick = { onToggleSelection("album_${second.id}") },
+                                    onClick = { if (isSelectionMode) onToggleSelection("album_${second.id}") else onNavigateToAlbumDetails(second.title) },
+                                    isHeroHidden = secondHeroId in hiddenHeroItemIds,
+                                    interactionEnabled = isHeroInteractive,
+                                    onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                        { bounds, visibleBounds, cornerPx ->
+                                            onOpenHeroDetails?.invoke(
+                                                LibraryHeroSelection(
+                                                    itemId = secondHeroId,
+                                                    kind = LibraryHeroKind.Album,
+                                                    targetId = second.title,
+                                                    previewTitle = second.title,
+                                                    previewArtworkUri = second.imageUrl,
+                                                    sourceBounds = bounds,
+                                                    sourceVisibleBounds = visibleBounds,
+                                                    sourceCornerRadiusPx = cornerPx
+                                                )
+                                            )
+                                        }
+                                    } else null
+                                )
                             } else {
                                 Spacer(modifier = Modifier.weight(1f))
                             }
@@ -1087,6 +1255,8 @@ fun LibraryMainSection(
                 } else {
                     items(sortedAlbums.size) { i ->
                         val a = sortedAlbums[i]
+                        val heroId = "library:$tabName:album:${a.id}"
+                        if (useHeroMorph) PreloadImmersivePalette(a.imageUrl)
                         PlaylistResultItem(
                             title = a.title, 
                             subtitle = a.subtitle, 
@@ -1095,7 +1265,25 @@ fun LibraryMainSection(
                             isSelectionMode = isSelectionMode,
                             isSelected = selectedItems.contains("album_${a.id}"),
                             onLongClick = { onToggleSelection("album_${a.id}") },
-                            onClick = { if (isSelectionMode) onToggleSelection("album_${a.id}") else onNavigateToAlbumDetails(a.title) }
+                            onClick = { if (isSelectionMode) onToggleSelection("album_${a.id}") else onNavigateToAlbumDetails(a.title) },
+                            isHeroHidden = heroId in hiddenHeroItemIds,
+                            interactionEnabled = isHeroInteractive,
+                            onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                { bounds, visibleBounds, cornerPx ->
+                                    onOpenHeroDetails?.invoke(
+                                        LibraryHeroSelection(
+                                            itemId = heroId,
+                                            kind = LibraryHeroKind.Album,
+                                            targetId = a.title,
+                                            previewTitle = a.title,
+                                            previewArtworkUri = a.imageUrl,
+                                            sourceBounds = bounds,
+                                            sourceVisibleBounds = visibleBounds,
+                                            sourceCornerRadiusPx = cornerPx
+                                        )
+                                    )
+                                }
+                            } else null
                         )
                     }
                 }
@@ -1108,9 +1296,67 @@ fun LibraryMainSection(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            ArtistResultItem(name = rowItems[0].title, imageUrl = rowItems[0].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("artist_${rowItems[0].id}"), onLongClick = { onToggleSelection("artist_${rowItems[0].id}") }, onClick = { if (isSelectionMode) onToggleSelection("artist_${rowItems[0].id}") else onNavigateToArtistDetails(rowItems[0].title) })
+                            val first = rowItems[0]
+                            val firstHeroId = "library:$tabName:artist:${first.id}"
+                            if (useHeroMorph) PreloadImmersivePalette(first.imageUrl)
+                            ArtistResultItem(
+                                name = first.title,
+                                imageUrl = first.imageUrl ?: "",
+                                modifier = Modifier.weight(1f),
+                                isSelectionMode = isSelectionMode,
+                                isSelected = selectedItems.contains("artist_${first.id}"),
+                                onLongClick = { onToggleSelection("artist_${first.id}") },
+                                onClick = { if (isSelectionMode) onToggleSelection("artist_${first.id}") else onNavigateToArtistDetails(first.title) },
+                                isHeroHidden = firstHeroId in hiddenHeroItemIds,
+                                interactionEnabled = isHeroInteractive,
+                                onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                    { bounds, visibleBounds, cornerPx ->
+                                        onOpenHeroDetails?.invoke(
+                                            LibraryHeroSelection(
+                                                itemId = firstHeroId,
+                                                kind = LibraryHeroKind.Artist,
+                                                targetId = first.title,
+                                                previewTitle = first.title,
+                                                previewArtworkUri = first.imageUrl,
+                                                sourceBounds = bounds,
+                                                sourceVisibleBounds = visibleBounds,
+                                                sourceCornerRadiusPx = cornerPx
+                                            )
+                                        )
+                                    }
+                                } else null
+                            )
                             if (rowItems.size > 1) {
-                                ArtistResultItem(name = rowItems[1].title, imageUrl = rowItems[1].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("artist_${rowItems[1].id}"), onLongClick = { onToggleSelection("artist_${rowItems[1].id}") }, onClick = { if (isSelectionMode) onToggleSelection("artist_${rowItems[1].id}") else onNavigateToArtistDetails(rowItems[1].title) })
+                                val second = rowItems[1]
+                                val secondHeroId = "library:$tabName:artist:${second.id}"
+                                if (useHeroMorph) PreloadImmersivePalette(second.imageUrl)
+                                ArtistResultItem(
+                                    name = second.title,
+                                    imageUrl = second.imageUrl ?: "",
+                                    modifier = Modifier.weight(1f),
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = selectedItems.contains("artist_${second.id}"),
+                                    onLongClick = { onToggleSelection("artist_${second.id}") },
+                                    onClick = { if (isSelectionMode) onToggleSelection("artist_${second.id}") else onNavigateToArtistDetails(second.title) },
+                                    isHeroHidden = secondHeroId in hiddenHeroItemIds,
+                                    interactionEnabled = isHeroInteractive,
+                                    onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                        { bounds, visibleBounds, cornerPx ->
+                                            onOpenHeroDetails?.invoke(
+                                                LibraryHeroSelection(
+                                                    itemId = secondHeroId,
+                                                    kind = LibraryHeroKind.Artist,
+                                                    targetId = second.title,
+                                                    previewTitle = second.title,
+                                                    previewArtworkUri = second.imageUrl,
+                                                    sourceBounds = bounds,
+                                                    sourceVisibleBounds = visibleBounds,
+                                                    sourceCornerRadiusPx = cornerPx
+                                                )
+                                            )
+                                        }
+                                    } else null
+                                )
                             } else {
                                 Spacer(modifier = Modifier.weight(1f))
                             }
@@ -1119,6 +1365,8 @@ fun LibraryMainSection(
                 } else {
                     items(sortedArtists.size) { i ->
                         val a = sortedArtists[i]
+                        val heroId = "library:$tabName:artist:${a.id}"
+                        if (useHeroMorph) PreloadImmersivePalette(a.imageUrl)
                         PlaylistResultItem(
                             title = a.title, 
                             subtitle = a.subtitle, 
@@ -1127,7 +1375,25 @@ fun LibraryMainSection(
                             isSelectionMode = isSelectionMode,
                             isSelected = selectedItems.contains("artist_${a.id}"),
                             onLongClick = { onToggleSelection("artist_${a.id}") },
-                            onClick = { if (isSelectionMode) onToggleSelection("artist_${a.id}") else onNavigateToArtistDetails(a.title) }
+                            onClick = { if (isSelectionMode) onToggleSelection("artist_${a.id}") else onNavigateToArtistDetails(a.title) },
+                            isHeroHidden = heroId in hiddenHeroItemIds,
+                            interactionEnabled = isHeroInteractive,
+                            onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                { bounds, visibleBounds, cornerPx ->
+                                    onOpenHeroDetails?.invoke(
+                                        LibraryHeroSelection(
+                                            itemId = heroId,
+                                            kind = LibraryHeroKind.Artist,
+                                            targetId = a.title,
+                                            previewTitle = a.title,
+                                            previewArtworkUri = a.imageUrl,
+                                            sourceBounds = bounds,
+                                            sourceVisibleBounds = visibleBounds,
+                                            sourceCornerRadiusPx = cornerPx
+                                        )
+                                    )
+                                }
+                            } else null
                         )
                     }
                 }
@@ -1156,9 +1422,67 @@ fun LibraryMainSection(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                                 ) {
-                                    ArtistResultItem(name = rowItems[0].title, imageUrl = rowItems[0].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("artist_${rowItems[0].id}"), onLongClick = { onToggleSelection("artist_${rowItems[0].id}") }, onClick = { if (isSelectionMode) onToggleSelection("artist_${rowItems[0].id}") else onNavigateToArtistDetails(rowItems[0].title) })
+                                    val first = rowItems[0]
+                                    val firstHeroId = "library:$tabName:artist:${first.id}"
+                                    if (useHeroMorph) PreloadImmersivePalette(first.imageUrl)
+                                    ArtistResultItem(
+                                        name = first.title,
+                                        imageUrl = first.imageUrl ?: "",
+                                        modifier = Modifier.weight(1f),
+                                        isSelectionMode = isSelectionMode,
+                                        isSelected = selectedItems.contains("artist_${first.id}"),
+                                        onLongClick = { onToggleSelection("artist_${first.id}") },
+                                        onClick = { if (isSelectionMode) onToggleSelection("artist_${first.id}") else onNavigateToArtistDetails(first.title) },
+                                        isHeroHidden = firstHeroId in hiddenHeroItemIds,
+                                        interactionEnabled = isHeroInteractive,
+                                        onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                            { bounds, visibleBounds, cornerPx ->
+                                                onOpenHeroDetails?.invoke(
+                                                    LibraryHeroSelection(
+                                                        itemId = firstHeroId,
+                                                        kind = LibraryHeroKind.Artist,
+                                                        targetId = first.title,
+                                                        previewTitle = first.title,
+                                                        previewArtworkUri = first.imageUrl,
+                                                        sourceBounds = bounds,
+                                                        sourceVisibleBounds = visibleBounds,
+                                                        sourceCornerRadiusPx = cornerPx
+                                                    )
+                                                )
+                                            }
+                                        } else null
+                                    )
                                     if (rowItems.size > 1) {
-                                        ArtistResultItem(name = rowItems[1].title, imageUrl = rowItems[1].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("artist_${rowItems[1].id}"), onLongClick = { onToggleSelection("artist_${rowItems[1].id}") }, onClick = { if (isSelectionMode) onToggleSelection("artist_${rowItems[1].id}") else onNavigateToArtistDetails(rowItems[1].title) })
+                                        val second = rowItems[1]
+                                        val secondHeroId = "library:$tabName:artist:${second.id}"
+                                        if (useHeroMorph) PreloadImmersivePalette(second.imageUrl)
+                                        ArtistResultItem(
+                                            name = second.title,
+                                            imageUrl = second.imageUrl ?: "",
+                                            modifier = Modifier.weight(1f),
+                                            isSelectionMode = isSelectionMode,
+                                            isSelected = selectedItems.contains("artist_${second.id}"),
+                                            onLongClick = { onToggleSelection("artist_${second.id}") },
+                                            onClick = { if (isSelectionMode) onToggleSelection("artist_${second.id}") else onNavigateToArtistDetails(second.title) },
+                                            isHeroHidden = secondHeroId in hiddenHeroItemIds,
+                                            interactionEnabled = isHeroInteractive,
+                                            onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                                { bounds, visibleBounds, cornerPx ->
+                                                    onOpenHeroDetails?.invoke(
+                                                        LibraryHeroSelection(
+                                                            itemId = secondHeroId,
+                                                            kind = LibraryHeroKind.Artist,
+                                                            targetId = second.title,
+                                                            previewTitle = second.title,
+                                                            previewArtworkUri = second.imageUrl,
+                                                            sourceBounds = bounds,
+                                                            sourceVisibleBounds = visibleBounds,
+                                                            sourceCornerRadiusPx = cornerPx
+                                                        )
+                                                    )
+                                                }
+                                            } else null
+                                        )
                                     } else {
                                         Spacer(modifier = Modifier.weight(1f))
                                     }
@@ -1167,6 +1491,8 @@ fun LibraryMainSection(
                         } else {
                             items(sortedFavoriteArtists.size) { i ->
                                 val a = sortedFavoriteArtists[i]
+                                val heroId = "library:$tabName:artist:${a.id}"
+                                if (useHeroMorph) PreloadImmersivePalette(a.imageUrl)
                                 PlaylistResultItem(
                                     title = a.title, 
                                     subtitle = a.subtitle, 
@@ -1175,7 +1501,25 @@ fun LibraryMainSection(
                                     isSelectionMode = isSelectionMode,
                                     isSelected = selectedItems.contains("artist_${a.id}"),
                                     onLongClick = { onToggleSelection("artist_${a.id}") },
-                                    onClick = { if (isSelectionMode) onToggleSelection("artist_${a.id}") else onNavigateToArtistDetails(a.title) }
+                                    onClick = { if (isSelectionMode) onToggleSelection("artist_${a.id}") else onNavigateToArtistDetails(a.title) },
+                                    isHeroHidden = heroId in hiddenHeroItemIds,
+                                    interactionEnabled = isHeroInteractive,
+                                    onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                        { bounds, visibleBounds, cornerPx ->
+                                            onOpenHeroDetails?.invoke(
+                                                LibraryHeroSelection(
+                                                    itemId = heroId,
+                                                    kind = LibraryHeroKind.Artist,
+                                                    targetId = a.title,
+                                                    previewTitle = a.title,
+                                                    previewArtworkUri = a.imageUrl,
+                                                    sourceBounds = bounds,
+                                                    sourceVisibleBounds = visibleBounds,
+                                                    sourceCornerRadiusPx = cornerPx
+                                                )
+                                            )
+                                        }
+                                    } else null
                                 )
                             }
                         }
@@ -1230,9 +1574,69 @@ fun LibraryMainSection(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                                 ) {
-                                    AlbumResultItem(title = rowItems[0].title, year = rowItems[0].subtitle, imageUrl = rowItems[0].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("album_${rowItems[0].id}"), onLongClick = { onToggleSelection("album_${rowItems[0].id}") }, onClick = { if (isSelectionMode) onToggleSelection("album_${rowItems[0].id}") else onNavigateToAlbumDetails(rowItems[0].title) })
+                                    val first = rowItems[0]
+                                    val firstHeroId = "library:$tabName:album:${first.id}"
+                                    if (useHeroMorph) PreloadImmersivePalette(first.imageUrl)
+                                    AlbumResultItem(
+                                        title = first.title,
+                                        year = first.subtitle,
+                                        imageUrl = first.imageUrl ?: "",
+                                        modifier = Modifier.weight(1f),
+                                        isSelectionMode = isSelectionMode,
+                                        isSelected = selectedItems.contains("album_${first.id}"),
+                                        onLongClick = { onToggleSelection("album_${first.id}") },
+                                        onClick = { if (isSelectionMode) onToggleSelection("album_${first.id}") else onNavigateToAlbumDetails(first.title) },
+                                        isHeroHidden = firstHeroId in hiddenHeroItemIds,
+                                        interactionEnabled = isHeroInteractive,
+                                        onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                            { bounds, visibleBounds, cornerPx ->
+                                                onOpenHeroDetails?.invoke(
+                                                    LibraryHeroSelection(
+                                                        itemId = firstHeroId,
+                                                        kind = LibraryHeroKind.Album,
+                                                        targetId = first.title,
+                                                        previewTitle = first.title,
+                                                        previewArtworkUri = first.imageUrl,
+                                                        sourceBounds = bounds,
+                                                        sourceVisibleBounds = visibleBounds,
+                                                        sourceCornerRadiusPx = cornerPx
+                                                    )
+                                                )
+                                            }
+                                        } else null
+                                    )
                                     if (rowItems.size > 1) {
-                                        AlbumResultItem(title = rowItems[1].title, year = rowItems[1].subtitle, imageUrl = rowItems[1].imageUrl ?: "", modifier = Modifier.weight(1f), isSelectionMode = isSelectionMode, isSelected = selectedItems.contains("album_${rowItems[1].id}"), onLongClick = { onToggleSelection("album_${rowItems[1].id}") }, onClick = { if (isSelectionMode) onToggleSelection("album_${rowItems[1].id}") else onNavigateToAlbumDetails(rowItems[1].title) })
+                                        val second = rowItems[1]
+                                        val secondHeroId = "library:$tabName:album:${second.id}"
+                                        if (useHeroMorph) PreloadImmersivePalette(second.imageUrl)
+                                        AlbumResultItem(
+                                            title = second.title,
+                                            year = second.subtitle,
+                                            imageUrl = second.imageUrl ?: "",
+                                            modifier = Modifier.weight(1f),
+                                            isSelectionMode = isSelectionMode,
+                                            isSelected = selectedItems.contains("album_${second.id}"),
+                                            onLongClick = { onToggleSelection("album_${second.id}") },
+                                            onClick = { if (isSelectionMode) onToggleSelection("album_${second.id}") else onNavigateToAlbumDetails(second.title) },
+                                            isHeroHidden = secondHeroId in hiddenHeroItemIds,
+                                            interactionEnabled = isHeroInteractive,
+                                            onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                                { bounds, visibleBounds, cornerPx ->
+                                                    onOpenHeroDetails?.invoke(
+                                                        LibraryHeroSelection(
+                                                            itemId = secondHeroId,
+                                                            kind = LibraryHeroKind.Album,
+                                                            targetId = second.title,
+                                                            previewTitle = second.title,
+                                                            previewArtworkUri = second.imageUrl,
+                                                            sourceBounds = bounds,
+                                                            sourceVisibleBounds = visibleBounds,
+                                                            sourceCornerRadiusPx = cornerPx
+                                                        )
+                                                    )
+                                                }
+                                            } else null
+                                        )
                                     } else {
                                         Spacer(modifier = Modifier.weight(1f))
                                     }
@@ -1241,6 +1645,8 @@ fun LibraryMainSection(
                         } else {
                             items(sortedFavoriteAlbums.size) { i ->
                                 val a = sortedFavoriteAlbums[i]
+                                val heroId = "library:$tabName:album:${a.id}"
+                                if (useHeroMorph) PreloadImmersivePalette(a.imageUrl)
                                 PlaylistResultItem(
                                     title = a.title, 
                                     subtitle = a.subtitle, 
@@ -1249,7 +1655,25 @@ fun LibraryMainSection(
                                     isSelectionMode = isSelectionMode,
                                     isSelected = selectedItems.contains("album_${a.id}"),
                                     onLongClick = { onToggleSelection("album_${a.id}") },
-                                    onClick = { if (isSelectionMode) onToggleSelection("album_${a.id}") else onNavigateToAlbumDetails(a.title) }
+                                    onClick = { if (isSelectionMode) onToggleSelection("album_${a.id}") else onNavigateToAlbumDetails(a.title) },
+                                    isHeroHidden = heroId in hiddenHeroItemIds,
+                                    interactionEnabled = isHeroInteractive,
+                                    onHeroClick = if (!isSelectionMode && useHeroMorph) {
+                                        { bounds, visibleBounds, cornerPx ->
+                                            onOpenHeroDetails?.invoke(
+                                                LibraryHeroSelection(
+                                                    itemId = heroId,
+                                                    kind = LibraryHeroKind.Album,
+                                                    targetId = a.title,
+                                                    previewTitle = a.title,
+                                                    previewArtworkUri = a.imageUrl,
+                                                    sourceBounds = bounds,
+                                                    sourceVisibleBounds = visibleBounds,
+                                                    sourceCornerRadiusPx = cornerPx
+                                                )
+                                            )
+                                        }
+                                    } else null
                                 )
                             }
                         }

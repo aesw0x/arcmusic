@@ -1,7 +1,10 @@
 package com.aeswox.arcmusic.playback.extractor
 
 import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -12,6 +15,7 @@ import androidx.media3.extractor.SeekPoint
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.DefaultExtractorsFactory
+import java.io.File
 import java.io.RandomAccessFile
 
 class CustomExtractorsFactory(private val filePath: String? = null) : ExtractorsFactory {
@@ -22,12 +26,13 @@ class CustomExtractorsFactory(private val filePath: String? = null) : Extractors
         return createExtractors(Uri.EMPTY, mutableMapOf())
     }
 
+    @OptIn(UnstableApi::class)
     override fun createExtractors(uri: Uri, responseHeaders: MutableMap<String, MutableList<String>>): Array<Extractor> {
         val extractors = defaultFactory.createExtractors(uri, responseHeaders)
-        val path = filePath ?: uri.path
+        val path = filePath ?: uri.path?.takeIf { File(it).exists() }
         if (path != null && (path.endsWith(".m4a", true) || path.endsWith(".mp4", true))) {
             for (i in extractors.indices) {
-                if (extractors[i].javaClass.simpleName == "FragmentedMp4Extractor") {
+                if (extractors[i] is FragmentedMp4Extractor) {
                     extractors[i] = SeekableFragmentedMp4Extractor(extractors[i], path)
                 }
             }
@@ -67,95 +72,105 @@ class SeekableFragmentedMp4Extractor(
 
     override fun release() = delegate.release()
 
+    @OptIn(UnstableApi::class)
     private fun buildSeekMap(path: String): SeekMap? {
         try {
-            val file = RandomAccessFile(path, "r")
-            val length = file.length()
-            var pos = 0L
-            var timescale = 0L
             val offsets = mutableListOf<Long>()
             val timesUs = mutableListOf<Long>()
+            RandomAccessFile(path, "r").use { file ->
+                val length = file.length()
+                var pos = 0L
+                var timescale = 0L
 
-            while (pos < length) {
-                file.seek(pos)
-                if (length - pos < 8) break
-                var size = file.readInt().toLong() and 0xFFFFFFFFL
-                val type = ByteArray(4)
-                file.readFully(type)
-                val typeStr = String(type)
+                while (pos < length) {
+                    file.seek(pos)
+                    if (length - pos < 8) break
+                    var size = file.readInt().toLong() and 0xFFFFFFFFL
+                    val type = ByteArray(4)
+                    file.readFully(type)
+                    val typeStr = String(type)
 
-                var headerLen = 8L
-                if (size == 1L) {
-                    if (length - pos < 16) break
-                    size = file.readLong()
-                    headerLen = 16L
-                } else if (size == 0L) {
-                    size = length - pos
-                }
-                if (size < headerLen) break
-
-                when (typeStr) {
-                    "moov", "trak", "mdia", "traf" -> {
-                        pos += headerLen
+                    var headerLen = 8L
+                    if (size == 1L) {
+                        if (length - pos < 16) break
+                        size = file.readLong()
+                        headerLen = 16L
+                    } else if (size == 0L) {
+                        size = length - pos
                     }
-                    "mdhd" -> {
-                        val version = file.read()
-                        file.read(ByteArray(3))
-                        if (version == 1) {
-                            file.readLong(); file.readLong()
-                            timescale = file.readInt().toLong() and 0xFFFFFFFFL
-                        } else {
-                            file.readInt(); file.readInt()
-                            timescale = file.readInt().toLong() and 0xFFFFFFFFL
+                    if (size < headerLen || pos + size > length) break
+
+                    when (typeStr) {
+                        "moov", "trak", "mdia", "traf" -> {
+                            pos += headerLen
                         }
-                        pos += size
-                    }
-                    "moof" -> {
-                        // Store the byte offset of the moof box. This is where FragmentedMp4Extractor can seek to.
-                        val moofPos = pos
-                        pos += headerLen // dive in to find tfdt
-                        var foundTfdt = false
-                        while (pos < moofPos + size && !foundTfdt) {
-                            file.seek(pos)
-                            if (length - pos < 8) break
-                            var innerSize = file.readInt().toLong() and 0xFFFFFFFFL
-                            val innerType = ByteArray(4)
-                            file.readFully(innerType)
-                            val innerTypeStr = String(innerType)
-                            
-                            var innerHeaderLen = 8L
-                            if (innerSize == 1L) {
-                                innerSize = file.readLong()
-                                innerHeaderLen = 16L
-                            }
-                            
-                            if (innerTypeStr == "traf") {
-                                pos += innerHeaderLen
-                            } else if (innerTypeStr == "tfdt") {
-                                val v = file.read()
-                                file.read(ByteArray(3))
-                                val baseDecodeTime = if (v == 1) file.readLong() else file.readInt().toLong() and 0xFFFFFFFFL
-                                if (timescale > 0) {
-                                    val timeUs = (baseDecodeTime * 1000000L) / timescale
-                                    offsets.add(moofPos)
-                                    timesUs.add(timeUs)
-                                }
-                                foundTfdt = true
-                                pos = moofPos + size // skip rest of moof
+                        "mdhd" -> {
+                            val version = file.read()
+                            file.read(ByteArray(3))
+                            if (version == 1) {
+                                if (length - file.filePointer < 20) break
+                                file.readLong(); file.readLong()
+                                timescale = file.readInt().toLong() and 0xFFFFFFFFL
                             } else {
-                                pos += innerSize
+                                if (length - file.filePointer < 12) break
+                                file.readInt(); file.readInt()
+                                timescale = file.readInt().toLong() and 0xFFFFFFFFL
+                            }
+                            pos += size
+                        }
+                        "moof" -> {
+                            val moofPos = pos
+                            val moofEnd = (moofPos + size).coerceAtMost(length)
+                            pos += headerLen
+                            var foundTfdt = false
+                            while (pos < moofEnd && !foundTfdt) {
+                                file.seek(pos)
+                                if (moofEnd - pos < 8) break
+                                var innerSize = file.readInt().toLong() and 0xFFFFFFFFL
+                                val innerType = ByteArray(4)
+                                file.readFully(innerType)
+                                val innerTypeStr = String(innerType)
+
+                                var innerHeaderLen = 8L
+                                if (innerSize == 1L) {
+                                    if (moofEnd - pos < 16) break
+                                    innerSize = file.readLong()
+                                    innerHeaderLen = 16L
+                                } else if (innerSize == 0L) {
+                                    innerSize = moofEnd - pos
+                                }
+                                if (innerSize < innerHeaderLen || pos + innerSize > moofEnd) break
+
+                                if (innerTypeStr == "traf") {
+                                    pos += innerHeaderLen
+                                } else if (innerTypeStr == "tfdt") {
+                                    if (moofEnd - file.filePointer < 8) break
+                                    val v = file.read()
+                                    file.read(ByteArray(3))
+                                    val needed = if (v == 1) 8L else 4L
+                                    if (moofEnd - file.filePointer < needed) break
+                                    val baseDecodeTime = if (v == 1) file.readLong() else file.readInt().toLong() and 0xFFFFFFFFL
+                                    if (timescale > 0) {
+                                        val timeUs = Util.scaleLargeTimestamp(baseDecodeTime, C.MICROS_PER_SECOND, timescale)
+                                        offsets.add(moofPos)
+                                        timesUs.add(timeUs)
+                                    }
+                                    foundTfdt = true
+                                    pos = moofEnd
+                                } else {
+                                    pos += innerSize
+                                }
+                            }
+                            if (!foundTfdt) {
+                                pos = moofEnd
                             }
                         }
-                        if (!foundTfdt) {
-                            pos = moofPos + size
+                        else -> {
+                            pos += size
                         }
-                    }
-                    else -> {
-                        pos += size
                     }
                 }
             }
-            file.close()
 
             if (offsets.isNotEmpty() && timesUs.isNotEmpty()) {
                 val totalDurationUs = timesUs.last() // We will use the last tfdt as approximate duration
