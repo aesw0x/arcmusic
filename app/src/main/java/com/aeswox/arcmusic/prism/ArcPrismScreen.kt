@@ -104,6 +104,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
+import com.aeswox.arcmusic.AppCornerRadius
 import com.aeswox.arcmusic.GlassCard
 import com.aeswox.arcmusic.NightOwlPersonalityCard
 import com.aeswox.arcmusic.db.entities.Track
@@ -2105,6 +2106,7 @@ private fun PrismSummarySlide(
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         OpalStaggeredEntrance(slideActive = slideActive, delayMillis = 50) {
+            val cardShape = RoundedCornerShape(AppCornerRadius)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2112,31 +2114,37 @@ private fun PrismSummarySlide(
                         rotationY = tilt.x * 5.5f
                         rotationX = -tilt.y * 5.5f
                         cameraDistance = 12f * density
+                        shape = cardShape
+                        clip = true
                     }
             ) {
                 GlassCard(
-                    modifier = Modifier.drawWithContent {
-                        drawContent()
-                        val w = size.width
-                        val h = size.height
-                        if (w > 0f && h > 0f) {
-                            val shiftX = w * (0.5f + tilt.x * 0.42f)
-                            val shiftY = h * (0.5f + tilt.y * 0.42f)
-                            drawRect(
-                                brush = Brush.linearGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        OpalColors.Rose.copy(alpha = if (opal.isDark) 0.08f else 0.14f),
-                                        Color.White.copy(alpha = if (opal.isDark) 0.12f else 0.24f),
-                                        OpalColors.Mint.copy(alpha = if (opal.isDark) 0.08f else 0.14f),
-                                        Color.Transparent
+                    modifier = Modifier
+                        .clip(cardShape)
+                        .drawWithContent {
+                            drawContent()
+                            val w = size.width
+                            val h = size.height
+                            if (w > 0f && h > 0f) {
+                                val shiftX = w * (0.5f + tilt.x * 0.42f)
+                                val shiftY = h * (0.5f + tilt.y * 0.42f)
+                                val cornerPx = AppCornerRadius.toPx()
+                                drawRoundRect(
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            OpalColors.Rose.copy(alpha = if (opal.isDark) 0.08f else 0.14f),
+                                            Color.White.copy(alpha = if (opal.isDark) 0.12f else 0.24f),
+                                            OpalColors.Mint.copy(alpha = if (opal.isDark) 0.08f else 0.14f),
+                                            Color.Transparent
+                                        ),
+                                        start = Offset(shiftX - w * 0.45f, shiftY - h * 0.45f),
+                                        end = Offset(shiftX + w * 0.45f, shiftY + h * 0.45f)
                                     ),
-                                    start = Offset(shiftX - w * 0.45f, shiftY - h * 0.45f),
-                                    end = Offset(shiftX + w * 0.45f, shiftY + h * 0.45f)
+                                    cornerRadius = CornerRadius(cornerPx, cornerPx)
                                 )
-                            )
+                            }
                         }
-                    }
                 ) {
                     Column(modifier = Modifier.padding(22.dp)) {
                         Row(
