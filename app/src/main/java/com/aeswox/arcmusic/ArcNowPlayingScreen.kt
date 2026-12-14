@@ -55,7 +55,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 
@@ -92,6 +95,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 
 import androidx.compose.ui.graphics.drawscope.Stroke
+import com.aeswox.arcmusic.playback.AmbientLyricsWindowEffect
+import com.aeswox.arcmusic.playback.rememberAmbientLyricsEnvironment
+import com.aeswox.arcmusic.playback.shouldKeepScreenOnForAmbientLyrics
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 import androidx.compose.ui.input.pointer.pointerInput
 
@@ -333,9 +342,37 @@ fun ArcNowPlayingScreen(
     var lyricsControlsVisible by remember { mutableStateOf(true) }
     var controlsHeightPx by remember { mutableIntStateOf(0) }
 
+    val isForeground = rememberArcIsForeground()
+    val ambientLyricsEnabled by viewModel.ambientLyricsEnabled.collectAsState()
+    val lyricsDataForAmbient by viewModel.lyricsUiState.collectAsState()
+    val isPlaying by viewModel.isPlaying.collectAsState()
+    val hasSyncedLyrics = !lyricsDataForAmbient?.synced.isNullOrEmpty()
+    val ambientMonitoringActive = ambientLyricsEnabled &&
+        isNowPlayingActive &&
+        isForeground &&
+        showLyrics &&
+        isPlaying &&
+        hasSyncedLyrics
+    val ambientEnv = rememberAmbientLyricsEnvironment(monitoringActive = ambientMonitoringActive)
+    val keepScreenOn = shouldKeepScreenOnForAmbientLyrics(
+        ambientEnabled = ambientLyricsEnabled,
+        isNowPlayingActive = isNowPlayingActive,
+        isForeground = isForeground,
+        showLyrics = showLyrics,
+        isPlaying = isPlaying,
+        hasSyncedLyrics = hasSyncedLyrics,
+        isPocketCovered = ambientEnv.isPocketCovered,
+        isBatteryRestricted = ambientEnv.isBatteryRestricted
+    )
+    var isAmbientLyrics by remember { mutableStateOf(false) }
+    var ambientInteractionNonce by remember { mutableIntStateOf(0) }
+    var wakeOriginOffset by remember { mutableStateOf<Offset?>(null) }
+
     LaunchedEffect(showLyrics) {
         if (!showLyrics) {
             lyricsControlsVisible = true
+            isAmbientLyrics = false
+            wakeOriginOffset = null
         }
     }
 
@@ -344,6 +381,51 @@ fun ArcNowPlayingScreen(
             delay(LYRICS_CONTROLS_IDLE_MS)
             lyricsControlsVisible = false
         }
+    }
+
+    LaunchedEffect(keepScreenOn, lyricsControlsVisible, ambientInteractionNonce, ambientEnv.ambientDelayMs) {
+        if (!keepScreenOn) {
+            isAmbientLyrics = false
+            return@LaunchedEffect
+        }
+        if (!isAmbientLyrics) {
+            delay(ambientEnv.ambientDelayMs)
+            lyricsControlsVisible = false
+            isAmbientLyrics = true
+        }
+    }
+
+    AmbientLyricsWindowEffect(
+        keepScreenOn = keepScreenOn,
+        ambientActive = isAmbientLyrics && keepScreenOn
+    )
+
+    val ambientProgress by animateFloatAsState(
+        targetValue = if (isAmbientLyrics) 1f else 0f,
+        animationSpec = if (isAmbientLyrics) {
+            tween(durationMillis = 1150, easing = CubicBezierEasing(0.32f, 0f, 0.2f, 1f))
+        } else {
+            tween(durationMillis = 560, easing = CubicBezierEasing(0.18f, 1f, 0.32f, 1f))
+        },
+        label = "ambientLyricsProgress"
+    )
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val pixelShiftOffset = if (ambientProgress > 0.01f) {
+        val shiftTransition = rememberInfiniteTransition(label = "ambientPixelShift")
+        val phase by shiftTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * Math.PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(durationMillis = 120_000, easing = LinearEasing)),
+            label = "ambientShiftPhase"
+        )
+        with(density) {
+            Offset(
+                x = sin(phase) * 5.dp.toPx() * ambientProgress,
+                y = cos(phase * 0.7f) * 4.dp.toPx() * ambientProgress
+            )
+        }
+    } else {
+        Offset.Zero
     }
 
     var showQueue by remember { mutableStateOf(false) }
@@ -400,7 +482,14 @@ fun ArcNowPlayingScreen(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     androidx.activity.compose.BackHandler(enabled = showLyrics) {
-        showLyrics = false
+        if (isAmbientLyrics) {
+            wakeOriginOffset = null
+            isAmbientLyrics = false
+            lyricsControlsVisible = true
+            ambientInteractionNonce++
+        } else {
+            showLyrics = false
+        }
     }
 
     androidx.activity.compose.BackHandler(enabled = showQueue) {
@@ -456,7 +545,6 @@ fun ArcNowPlayingScreen(
 
     val canvasUrl by viewModel.canvasUrl.collectAsState()
     val canvasEnabled by viewModel.canvasEnabled.collectAsState()
-    val isPlaying by viewModel.isPlaying.collectAsState()
 
     // Trigger canvas fetch whenever the playing track changes
     LaunchedEffect(songToPlay?.id) {
@@ -484,20 +572,30 @@ fun ArcNowPlayingScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (isDarkTheme) darkThemeBgColor else lightThemeBgColor)
+            .background(
+                if (ambientProgress >= 0.99f) Color.Black
+                else if (isDarkTheme) darkThemeBgColor
+                else lightThemeBgColor
+            )
+            .pointerInput(showLyrics, isAmbientLyrics) {
+                if (showLyrics && !isAmbientLyrics) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.changes.any { it.pressed && !it.previousPressed }) {
+                                ambientInteractionNonce++
+                            }
+                        }
+                    }
+                }
+            }
     ) {
-
-        
-
-
-
-
-
-        val density = androidx.compose.ui.platform.LocalDensity.current
+        val renderHeavyBackdrop = ambientProgress < 0.99f
 
         // The background that Haze will read from
 
-        Box(modifier = Modifier.fillMaxSize()) {
+        if (renderHeavyBackdrop) {
+            Box(modifier = Modifier.fillMaxSize()) {
             val prevBgRequest = remember(previousImageUrl, context) {
                 ImageRequest.Builder(context)
                     .data(previousImageUrl)
@@ -675,7 +773,7 @@ fun ArcNowPlayingScreen(
                 if (canvasEnabled && activeCanvasUrl != null && canvasCacheFactory != null) {
                     com.aeswox.arcmusic.ui.components.CanvasArtworkPlayer(
                         url = activeCanvasUrl,
-                        isPlaying = isPlaying && isNowPlayingActive,
+                        isPlaying = isPlaying && isNowPlayingActive && !isAmbientLyrics,
                         cacheDataSourceFactory = canvasCacheFactory,
                         onCanvasColorExtracted = { canvasColor ->
                             if (canvasColor.luminance() > 0.65f) {
@@ -737,6 +835,61 @@ fun ArcNowPlayingScreen(
                     .background(Color.Black.copy(alpha = backgroundDimAlpha))
             )
 
+            }
+        }
+
+        if (ambientProgress > 0.001f) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (isAmbientLyrics) {
+                    if (ambientProgress >= 0.96f) {
+                        drawRect(Color.Black)
+                    } else {
+                        val t = (ambientProgress / 0.96f).coerceIn(0f, 1f)
+                        val center = Offset(size.width * 0.5f, size.height * 0.42f)
+                        val maxRadius = (hypot(size.width * 0.5f, size.height * 0.58f) * 1.15f)
+                            .let { it * (1.15f - 0.35f * t) }
+                            .coerceAtLeast(1f)
+                        val edgeAlpha = (t * 1.45f).coerceIn(0f, 1f)
+                        val midAlpha = ((t - 0.12f) / 0.78f).coerceIn(0f, 1f)
+                        val centerAlpha = ((t - 0.30f) / 0.70f).coerceIn(0f, 1f)
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colorStops = arrayOf(
+                                    0.0f to Color.Black.copy(alpha = centerAlpha),
+                                    0.55f to Color.Black.copy(alpha = midAlpha),
+                                    1.0f to Color.Black.copy(alpha = edgeAlpha)
+                                ),
+                                center = center,
+                                radius = maxRadius
+                            )
+                        )
+                    }
+                } else {
+                    val origin = wakeOriginOffset ?: Offset(size.width * 0.5f, size.height * 0.42f)
+                    val maxRadius = maxOf(
+                        hypot(origin.x, origin.y),
+                        hypot(size.width - origin.x, origin.y),
+                        hypot(origin.x, size.height - origin.y),
+                        hypot(size.width - origin.x, size.height - origin.y)
+                    )
+                    val wake = (1f - ambientProgress).coerceIn(0f, 1f)
+                    val feather = (maxRadius * 0.35f).coerceAtLeast(1f)
+                    val outerRadius = ((maxRadius + feather) * wake).coerceAtLeast(1f)
+                    val innerStop = ((outerRadius - feather) / outerRadius).coerceIn(0f, 0.99f)
+                    val veilAlpha = ambientProgress.coerceIn(0f, 1f)
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                innerStop to Color.Transparent,
+                                1.0f to Color.Black.copy(alpha = veilAlpha)
+                            ),
+                            center = origin,
+                            radius = outerRadius
+                        )
+                    )
+                }
+            }
         }
 
         
@@ -793,14 +946,19 @@ fun ArcNowPlayingScreen(
                         "lyrics" -> {
                             ArcLyricsContent(
                                 lyricsFraction = 1f,
-                                textColor = textColor,
+                                textColor = lerp(textColor, Color(0xFFD8D8D8), ambientProgress),
                                 isDarkTheme = isDarkTheme,
                                 accentColor = accentColor,
                                 isWhiteArtwork = isWhiteArtwork,
                                 imageUrl = imageUrl,
                                 lyricsControlsVisible = lyricsControlsVisible,
                                 controlsHeightPx = controlsHeightPx,
-                                onRevealControls = { lyricsControlsVisible = true },
+                                ambientProgress = ambientProgress,
+                                pixelShiftOffset = pixelShiftOffset,
+                                onRevealControls = {
+                                    lyricsControlsVisible = true
+                                    ambientInteractionNonce++
+                                },
                                 onHideControls = { lyricsControlsVisible = false },
                                 onDismiss = { showLyrics = false }
                             )
@@ -886,6 +1044,14 @@ fun ArcNowPlayingScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .scale(dipScale)
+                    .graphicsLayer {
+                        val ambientScale = 1f - 0.02f * ambientProgress
+                        alpha = 1f - 0.32f * ambientProgress
+                        scaleX = ambientScale
+                        scaleY = ambientScale
+                        translationX = pixelShiftOffset.x
+                        translationY = pixelShiftOffset.y + with(density) { 4.dp.toPx() } * ambientProgress
+                    }
                     .fillMaxWidth()
                     .onSizeChanged { controlsHeightPx = it.height }
                     .padding(horizontal = 24.dp)
@@ -894,6 +1060,10 @@ fun ArcNowPlayingScreen(
                 val isPlaying by viewModel.isPlaying.collectAsState()
                 val repeatMode by viewModel.repeatMode.collectAsState()
                 val shuffleEnabled by viewModel.shuffleModeEnabled.collectAsState()
+                val ambientControlsSoftWhite = Color(0xFFD8D8D8)
+                val controlsTint = lerp(textColor, ambientControlsSoftWhite, ambientProgress)
+                val pillBgColor = lerp(textColor.copy(alpha = 0.08f), Color.Transparent, ambientProgress)
+                val pillBorderColor = lerp(textColor.copy(alpha = 0.12f), ambientControlsSoftWhite.copy(alpha = 0.16f), ambientProgress)
 
                 Box(
                     modifier = Modifier
@@ -909,10 +1079,10 @@ fun ArcNowPlayingScreen(
                                 }
                             }
                         )
-                        .background(textColor.copy(alpha = 0.08f))
+                        .background(pillBgColor)
                         .border(
                             width = 1.dp,
-                            color = textColor.copy(alpha = 0.12f),
+                            color = pillBorderColor,
                             shape = RoundedCornerShape((32 * p + 100 * (1f - p)).dp)
                         )
                         .padding(
@@ -1012,10 +1182,10 @@ fun ArcNowPlayingScreen(
                             }
                         }
 
-                        val isControlsDark = textColor.luminance() < 0.5f
+                        val isControlsDark = controlsTint.luminance() < 0.5f
                         val highlightPlatterBaseColor = if (isControlsDark) Color(0xFF181818) else Color.White
                         val highlightPlatterColor = highlightPlatterBaseColor.copy(alpha = 0.6f)
-                        val inactiveControlTint = textColor.copy(alpha = 0.6f)
+                        val inactiveControlTint = controlsTint.copy(alpha = 0.6f)
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1089,7 +1259,7 @@ fun ArcNowPlayingScreen(
                                 Icon(
                                     imageVector = HugeIcons.Previous,
                                     contentDescription = "Previous",
-                                    tint = textColor,
+                                    tint = controlsTint,
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
@@ -1107,7 +1277,7 @@ fun ArcNowPlayingScreen(
                                 Icon(
                                     imageVector = if (isPlaying) HugeIcons.Pause else HugeIcons.Play,
                                     contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = textColor,
+                                    tint = controlsTint,
                                     modifier = Modifier.size(32.dp)
                                 )
                             }
@@ -1123,7 +1293,7 @@ fun ArcNowPlayingScreen(
                                 Icon(
                                     imageVector = HugeIcons.Next,
                                     contentDescription = "Next",
-                                    tint = textColor,
+                                    tint = controlsTint,
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
@@ -1192,6 +1362,22 @@ fun ArcNowPlayingScreen(
 
 
 
+
+    if (isAmbientLyrics) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        wakeOriginOffset = offset
+                        isAmbientLyrics = false
+                        lyricsControlsVisible = true
+                        ambientInteractionNonce++
+                        AppHaptics.click()
+                    }
+                }
+        )
+    }
 
     ArcModalBottomSheet(
         currentSheet = currentSheet,
@@ -2101,6 +2287,8 @@ fun ArcLyricsContent(
     imageUrl: String = "",
     lyricsControlsVisible: Boolean = true,
     controlsHeightPx: Int = 0,
+    ambientProgress: Float = 0f,
+    pixelShiftOffset: Offset = Offset.Zero,
     onRevealControls: () -> Unit = {},
     onHideControls: () -> Unit = {},
     onDismiss: () -> Unit = {}
@@ -2160,6 +2348,7 @@ fun ArcLyricsContent(
         .fillMaxSize()
         .graphicsLayer { alpha = lyricsFraction }
     ) {
+        val lyricsBreathScale = 1f - 0.025f * ambientProgress.coerceIn(0f, 1f)
         ArcLyricsPanel(
             lines = linesToRender,
             positionProvider = { (positionState.value - syncOffsetMs).coerceAtLeast(0L) },
@@ -2175,9 +2364,16 @@ fun ArcLyricsContent(
             active = isNowPlayingActive && lyricsFraction > 0.01f,
             applyFadingEdges = false,
             topPadding = 180.dp,
+            ambientProgress = ambientProgress,
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .graphicsLayer {
+                    compositingStrategy = CompositingStrategy.Offscreen
+                    scaleX = lyricsBreathScale
+                    scaleY = lyricsBreathScale
+                    translationX = pixelShiftOffset.x
+                    translationY = pixelShiftOffset.y
+                }
                 .drawWithContent {
                     drawContent()
                     

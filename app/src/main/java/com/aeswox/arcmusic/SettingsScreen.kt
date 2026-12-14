@@ -59,6 +59,8 @@ fun SettingsScreen(
     onResumeOnBluetoothEnabledChange: (Boolean) -> Unit,
     audioDuckingEnabled: Boolean = true,
     onAudioDuckingEnabledChange: (Boolean) -> Unit,
+    ambientLyricsEnabled: Boolean = true,
+    onAmbientLyricsEnabledChange: (Boolean) -> Unit = {},
     usbDacEnabled: Boolean = false,
     onUsbDacEnabledChange: (Boolean) -> Unit = {},
     usbDacConnected: Boolean = false,
@@ -328,6 +330,20 @@ fun SettingsScreen(
                                     onCheckedChange = { 
                                         AppHaptics.toggle(it)
                                         onAudioDuckingEnabledChange(it) 
+                                    }
+                                )
+                            },
+                            showArrow = false
+                        )
+                        SettingsItem(
+                            icon = Icons.Outlined.NightlightRound,
+                            text = "Ambient Lyrics Mode",
+                            trailingContent = {
+                                Switch(
+                                    checked = ambientLyricsEnabled,
+                                    onCheckedChange = {
+                                        AppHaptics.toggle(it)
+                                        onAmbientLyricsEnabledChange(it)
                                     }
                                 )
                             },

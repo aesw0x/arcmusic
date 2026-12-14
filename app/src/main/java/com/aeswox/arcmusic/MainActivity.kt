@@ -1254,6 +1254,7 @@ class MainActivity : ComponentActivity() {
                             val skipSilenceEnabled by viewModel.skipSilenceEnabled.collectAsState()
                             val resumeOnBluetoothEnabled by viewModel.resumeOnBluetoothEnabled.collectAsState()
                             val audioDuckingEnabled by viewModel.audioDuckingEnabled.collectAsState()
+                            val ambientLyricsEnabled by viewModel.ambientLyricsEnabled.collectAsState()
                             val usbDacEnabled by viewModel.usbDacEnabled.collectAsState()
                             val usbDacOutputState by viewModel.usbDacOutputState.collectAsState()
                             
@@ -1282,6 +1283,8 @@ class MainActivity : ComponentActivity() {
                                     onResumeOnBluetoothEnabledChange = { viewModel.setResumeOnBluetoothEnabled(it) },
                                     audioDuckingEnabled = audioDuckingEnabled,
                                     onAudioDuckingEnabledChange = { viewModel.setAudioDuckingEnabled(it) },
+                                    ambientLyricsEnabled = ambientLyricsEnabled,
+                                    onAmbientLyricsEnabledChange = { viewModel.setAmbientLyricsEnabled(it) },
                                     usbDacEnabled = usbDacEnabled,
                                     onUsbDacEnabledChange = { viewModel.setUsbDacEnabled(it) },
                                     usbDacConnected = usbDacOutputState == com.aeswox.arcmusic.playback.UsbDacOutputManager.State.CONNECTED,

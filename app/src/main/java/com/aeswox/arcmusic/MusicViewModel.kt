@@ -2543,6 +2543,16 @@ $catalog"""
         }
     }
 
+    val ambientLyricsEnabled: StateFlow<Boolean> = settingsRepository.ambientLyricsEnabled.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), true
+    )
+
+    fun setAmbientLyricsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAmbientLyricsEnabled(enabled)
+        }
+    }
+
     val usbDacEnabled: StateFlow<Boolean> = settingsRepository.usbDacEnabled.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), false
     )

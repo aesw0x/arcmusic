@@ -91,6 +91,7 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     private val SKIP_SILENCE_ENABLED_KEY = booleanPreferencesKey("skip_silence_enabled")
     private val RESUME_ON_BLUETOOTH_ENABLED_KEY = booleanPreferencesKey("resume_on_bluetooth_enabled")
     private val AUDIO_DUCKING_ENABLED_KEY = booleanPreferencesKey("audio_ducking_enabled")
+    private val AMBIENT_LYRICS_ENABLED_KEY = booleanPreferencesKey("ambient_lyrics_enabled")
     private val USB_DAC_ENABLED_KEY = booleanPreferencesKey("usb_dac_enabled")
     private val FFMPEG_EAC3_ENABLED_KEY = booleanPreferencesKey("ffmpeg_eac3_enabled")
     private val APP_ICON_VARIANT_KEY = stringPreferencesKey("app_icon_variant")
@@ -536,6 +537,10 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
         preferences[AUDIO_DUCKING_ENABLED_KEY] ?: true
     }
 
+    val ambientLyricsEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[AMBIENT_LYRICS_ENABLED_KEY] ?: true
+    }
+
     val usbDacEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[USB_DAC_ENABLED_KEY] ?: false
     }
@@ -565,6 +570,12 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     suspend fun setAudioDuckingEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[AUDIO_DUCKING_ENABLED_KEY] = enabled
+        }
+    }
+
+    suspend fun setAmbientLyricsEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[AMBIENT_LYRICS_ENABLED_KEY] = enabled
         }
     }
 

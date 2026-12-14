@@ -807,6 +807,7 @@ internal fun ArcLyricsPanel(
     active: Boolean = true,
     applyFadingEdges: Boolean = true,
     topPadding: androidx.compose.ui.unit.Dp = 40.dp,
+    ambientProgress: Float = 0f,
     modifier: Modifier = Modifier,
 ) {
     val clock = rememberArcLyricClock(positionProvider, isPlaying, active = active)
@@ -956,13 +957,31 @@ internal fun ArcLyricsPanel(
             val distance = abs(offset)
             val isActive = isSynced && if (isHeroMode) index == focusLine else index in activeRows
             val step = distance.coerceAtMost(LINE_FALLOFF_ALPHA.lastIndex)
+            val clampedAmbient = ambientProgress.coerceIn(0f, 1f)
             val lineAlpha by animateFloatAsState(
                 targetValue = when {
                     !isSynced -> 0.95f
                     isActive -> 1f
                     browsing -> BROWSING_ALPHA
                     isHeroMode -> 0f
-                    else -> LINE_FALLOFF_ALPHA[step]
+                    else -> {
+                        val normalAlpha = LINE_FALLOFF_ALPHA[step]
+                        val ambientNeighborAlpha = if (offset > 0) {
+                            when (distance) {
+                                1 -> 0.62f
+                                2 -> 0.48f
+                                3 -> 0.34f
+                                else -> 0.20f
+                            }
+                        } else {
+                            when (distance) {
+                                1 -> 0.36f
+                                2 -> 0.22f
+                                else -> 0.10f
+                            }
+                        }
+                        normalAlpha + (ambientNeighborAlpha - normalAlpha) * clampedAmbient
+                    }
                 },
                 animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
                 label = "lyricAlpha",
@@ -980,8 +999,9 @@ internal fun ArcLyricsPanel(
             )
 
             val glowEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            val glowTarget = GLOW_ALPHA * (1f - 0.45f * clampedAmbient)
             val glow by animateFloatAsState(
-                targetValue = if (isActive && glowEnabled && !isHeroMode) GLOW_ALPHA else 0f,
+                targetValue = if (isActive && glowEnabled && !isHeroMode) glowTarget else 0f,
                 animationSpec = tween(durationMillis = 420),
                 label = "lyricGlow",
             )
