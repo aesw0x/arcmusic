@@ -8,7 +8,12 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.IBinder
 import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import com.aeswox.arcmusic.db.MusicRepository
+import com.aeswox.arcmusic.playback.extractor.SeekableFragmentedMp4Extractor
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,8 +108,8 @@ class MetadataEnrichmentService : Service() {
                 composer = result.composer,
                 trackNumber = result.trackNumber,
                 discNumber = result.discNumber,
-                hasLyrics = result.hasLyrics,
-                isExplicit = result.isExplicit
+                hasLyrics = track.hasLyrics || result.hasLyrics,
+                isExplicit = (track.isExplicit == true) || result.isExplicit
             )
         }
         }
@@ -112,106 +117,7 @@ class MetadataEnrichmentService : Service() {
         Log.d("MetadataEnrichment", "Enrichment complete")
     }
     
-    private fun extractMp4DurationMs(filePath: String): Long {
-        try {
-            var timescale = 0L
-            var maxTfdt = 0L
-            var mvhdDuration = 0L
-
-            java.io.RandomAccessFile(filePath, "r").use { file ->
-                var pos = 0L
-                val length = file.length()
-
-                while (pos < length) {
-                    file.seek(pos)
-                    if (length - pos < 8) break
-                    var size = file.readInt().toLong() and 0xFFFFFFFFL
-                    val type = ByteArray(4)
-                    file.readFully(type)
-                    val typeStr = String(type)
-
-                    var headerLen = 8L
-                    if (size == 1L) {
-                        if (length - pos < 16) break
-                        size = file.readLong()
-                        headerLen = 16L
-                    } else if (size == 0L) {
-                        size = length - pos
-                    }
-                    if (size < headerLen || pos + size > length) break
-
-                    when (typeStr) {
-                        "moov", "trak", "mdia", "moof", "traf" -> {
-                            pos += headerLen
-                        }
-                        "mvhd" -> {
-                            val version = file.read()
-                            file.read(ByteArray(3))
-                            if (version == 1) {
-                                file.readLong(); file.readLong()
-                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                                val dur = file.readLong()
-                                if (timescale == 0L) timescale = ts
-                                if (dur > 0L) mvhdDuration = dur
-                            } else {
-                                file.readInt(); file.readInt()
-                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                                val dur = file.readInt().toLong() and 0xFFFFFFFFL
-                                if (timescale == 0L) timescale = ts
-                                if (dur > 0L) mvhdDuration = dur
-                            }
-                            pos += size
-                        }
-                        "mdhd" -> {
-                            val version = file.read()
-                            file.read(ByteArray(3))
-                            if (version == 1) {
-                                file.readLong(); file.readLong()
-                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                                val dur = file.readLong()
-                                if (mvhdDuration == 0L && dur > 0L) {
-                                    mvhdDuration = dur
-                                    timescale = ts
-                                }
-                            } else {
-                                file.readInt(); file.readInt()
-                                val ts = file.readInt().toLong() and 0xFFFFFFFFL
-                                val dur = file.readInt().toLong() and 0xFFFFFFFFL
-                                if (mvhdDuration == 0L && dur > 0L) {
-                                    mvhdDuration = dur
-                                    timescale = ts
-                                }
-                            }
-                            pos += size
-                        }
-                        "tfdt" -> {
-                            val version = file.read()
-                            file.read(ByteArray(3))
-                            val baseDecodeTime = if (version == 1) file.readLong() else file.readInt().toLong() and 0xFFFFFFFFL
-                            if (baseDecodeTime > maxTfdt) {
-                                maxTfdt = baseDecodeTime
-                            }
-                            pos += size
-                        }
-                        else -> {
-                            pos += size
-                        }
-                    }
-                }
-            }
-
-            if (timescale > 0) {
-                if (mvhdDuration > 0) {
-                    return (mvhdDuration * 1000) / timescale
-                } else if (maxTfdt > 0) {
-                    return (maxTfdt * 1000) / timescale
-                }
-            }
-        } catch (e: Exception) {
-            Log.e("MetadataEnrichment", "Custom parser failed for $filePath", e)
-        }
-        return 0L
-    }
+    private fun extractMp4DurationMs(filePath: String): Long = Companion.extractMp4DurationMs(filePath)
 
     override fun onDestroy() {
         serviceScope.cancel()
@@ -219,4 +125,152 @@ class MetadataEnrichmentService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private data class BoxHeader(val pos: Long, val size: Long, val type: String, val headerLen: Long)
+
+        private fun readBoxHeader(file: java.io.RandomAccessFile, pos: Long, limit: Long): BoxHeader? {
+            if (limit - pos < 8L) return null
+            file.seek(pos)
+            var size = file.readInt().toLong() and 0xFFFFFFFFL
+            val typeBytes = ByteArray(4)
+            file.readFully(typeBytes)
+            val type = String(typeBytes, Charsets.US_ASCII)
+            var headerLen = 8L
+            if (size == 1L) {
+                if (limit - pos < 16L) return null
+                size = file.readLong()
+                headerLen = 16L
+            } else if (size == 0L) {
+                size = limit - pos
+            }
+            if (size < headerLen || pos + size > limit) return null
+            return BoxHeader(pos, size, type, headerLen)
+        }
+
+        @OptIn(UnstableApi::class)
+        internal fun extractMp4DurationMs(filePath: String): Long {
+            val seekMap = SeekableFragmentedMp4Extractor.buildSeekMapFromFile(filePath)
+            val seekMapDurUs = seekMap?.durationUs ?: C.TIME_UNSET
+            if (seekMapDurUs != C.TIME_UNSET && seekMapDurUs > 0L) {
+                return seekMapDurUs / 1000L
+            }
+            return readNonFragmentedMp4DurationMs(filePath)
+        }
+
+        @OptIn(UnstableApi::class)
+        private fun readNonFragmentedMp4DurationMs(filePath: String): Long {
+            try {
+                var mvhdTimescale = 0L
+                var mvhdDuration = 0L
+                var audioTimescale = 0L
+                var audioDuration = 0L
+                var fallbackTimescale = 0L
+                var fallbackDuration = 0L
+
+                java.io.RandomAccessFile(filePath, "r").use { file ->
+                    val length = file.length()
+                    var pos = 0L
+                    while (pos < length) {
+                        val top = readBoxHeader(file, pos, length) ?: break
+                        val topEnd = top.pos + top.size
+                        if (top.type == "moov") {
+                            var moovPos = top.pos + top.headerLen
+                            while (moovPos < topEnd) {
+                                val child = readBoxHeader(file, moovPos, topEnd) ?: break
+                                val childEnd = child.pos + child.size
+                                when (child.type) {
+                                    "mvhd" -> {
+                                        val version = file.read()
+                                        if (childEnd - file.filePointer >= 3L) {
+                                            file.seek(file.filePointer + 3L)
+                                            if (version == 1 && childEnd - file.filePointer >= 28L) {
+                                                file.readLong(); file.readLong()
+                                                mvhdTimescale = file.readInt().toLong() and 0xFFFFFFFFL
+                                                mvhdDuration = file.readLong()
+                                            } else if (version != 1 && childEnd - file.filePointer >= 16L) {
+                                                file.readInt(); file.readInt()
+                                                mvhdTimescale = file.readInt().toLong() and 0xFFFFFFFFL
+                                                mvhdDuration = file.readInt().toLong() and 0xFFFFFFFFL
+                                            }
+                                        }
+                                    }
+                                    "trak" -> {
+                                        var trackTimescale = 0L
+                                        var trackDuration = 0L
+                                        var handlerType: String? = null
+                                        var trakPos = child.pos + child.headerLen
+                                        while (trakPos < childEnd) {
+                                            val trakChild = readBoxHeader(file, trakPos, childEnd) ?: break
+                                            val trakChildEnd = trakChild.pos + trakChild.size
+                                            if (trakChild.type == "mdia") {
+                                                var mdiaPos = trakChild.pos + trakChild.headerLen
+                                                while (mdiaPos < trakChildEnd) {
+                                                    val mdiaChild = readBoxHeader(file, mdiaPos, trakChildEnd) ?: break
+                                                    val mdiaChildEnd = mdiaChild.pos + mdiaChild.size
+                                                    when (mdiaChild.type) {
+                                                        "mdhd" -> {
+                                                            val version = file.read()
+                                                            if (mdiaChildEnd - file.filePointer >= 3L) {
+                                                                file.seek(file.filePointer + 3L)
+                                                                if (version == 1 && mdiaChildEnd - file.filePointer >= 28L) {
+                                                                    file.readLong(); file.readLong()
+                                                                    trackTimescale = file.readInt().toLong() and 0xFFFFFFFFL
+                                                                    trackDuration = file.readLong()
+                                                                } else if (version != 1 && mdiaChildEnd - file.filePointer >= 16L) {
+                                                                    file.readInt(); file.readInt()
+                                                                    trackTimescale = file.readInt().toLong() and 0xFFFFFFFFL
+                                                                    trackDuration = file.readInt().toLong() and 0xFFFFFFFFL
+                                                                }
+                                                            }
+                                                        }
+                                                        "hdlr" -> {
+                                                            if (mdiaChildEnd - file.filePointer >= 12L) {
+                                                                file.seek(file.filePointer + 8L)
+                                                                val hb = ByteArray(4)
+                                                                file.readFully(hb)
+                                                                handlerType = String(hb, Charsets.US_ASCII)
+                                                            }
+                                                        }
+                                                    }
+                                                    mdiaPos = mdiaChildEnd
+                                                }
+                                            }
+                                            trakPos = trakChildEnd
+                                        }
+                                        if (trackTimescale > 0L && trackDuration > 0L) {
+                                            if (fallbackTimescale == 0L) {
+                                                fallbackTimescale = trackTimescale
+                                                fallbackDuration = trackDuration
+                                            }
+                                            if (handlerType == "soun" && audioTimescale == 0L) {
+                                                audioTimescale = trackTimescale
+                                                audioDuration = trackDuration
+                                            }
+                                        }
+                                    }
+                                }
+                                moovPos = childEnd
+                            }
+                            break
+                        }
+                        pos = topEnd
+                    }
+                }
+
+                return when {
+                    mvhdTimescale > 0L && mvhdDuration > 0L ->
+                        Util.scaleLargeTimestamp(mvhdDuration, 1000L, mvhdTimescale)
+                    audioTimescale > 0L && audioDuration > 0L ->
+                        Util.scaleLargeTimestamp(audioDuration, 1000L, audioTimescale)
+                    fallbackTimescale > 0L && fallbackDuration > 0L ->
+                        Util.scaleLargeTimestamp(fallbackDuration, 1000L, fallbackTimescale)
+                    else -> 0L
+                }
+            } catch (e: Exception) {
+                Log.e("MetadataEnrichment", "Custom parser failed for $filePath", e)
+                return 0L
+            }
+        }
+    }
 }

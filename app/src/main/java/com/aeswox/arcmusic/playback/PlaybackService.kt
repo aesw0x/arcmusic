@@ -1,8 +1,17 @@
 package com.aeswox.arcmusic.playback
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes as PlatformAudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaCodecList
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -52,9 +61,104 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private lateinit var player: ExoPlayer
+    private var audioManager: AudioManager? = null
+    private var audioDuckingEnabled: Boolean = true
+    private var hasAudioFocus: Boolean = false
+    private var resumeOnFocusGain: Boolean = false
+    private var changingPlayStateFromFocus: Boolean = false
+    private var activeFocusRequest: AudioFocusRequest? = null
+    private var resumeOnBluetoothEnabled: Boolean = false
+    private val knownBluetoothOutputIds = HashSet<Int>()
+    private var btDeviceCallback: AudioDeviceCallback? = null
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                if (resumeOnFocusGain) {
+                    resumeOnFocusGain = false
+                    setPlayerPlayingFromFocus(true)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                resumeOnFocusGain = false
+                abandonPlaybackAudioFocus()
+                setPlayerPlayingFromFocus(false)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                resumeOnFocusGain = player.playWhenReady || player.isPlaying
+                setPlayerPlayingFromFocus(false)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (!audioDuckingEnabled) {
+                    resumeOnFocusGain = player.playWhenReady || player.isPlaying
+                    setPlayerPlayingFromFocus(false)
+                }
+            }
+        }
+    }
+
+    private fun setPlayerPlayingFromFocus(shouldPlay: Boolean) {
+        changingPlayStateFromFocus = true
+        try {
+            if (shouldPlay) player.play() else player.pause()
+        } finally {
+            changingPlayStateFromFocus = false
+        }
+    }
+
+    private fun requestPlaybackAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        val platformAttrs = PlatformAudioAttributes.Builder()
+            .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+            .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(platformAttrs)
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(!audioDuckingEnabled)
+            .setOnAudioFocusChangeListener(audioFocusListener, Handler(Looper.getMainLooper()))
+            .build()
+        activeFocusRequest = req
+        return when (am.requestAudioFocus(req)) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                hasAudioFocus = true
+                true
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                hasAudioFocus = false
+                resumeOnFocusGain = true
+                false
+            }
+            else -> {
+                hasAudioFocus = false
+                false
+            }
+        }
+    }
+
+    private fun abandonPlaybackAudioFocus() {
+        val am = audioManager
+        activeFocusRequest?.let { req ->
+            am?.abandonAudioFocusRequest(req)
+        }
+        activeFocusRequest = null
+        hasAudioFocus = false
+    }
+
+    private fun isBluetoothOutputDevice(info: AudioDeviceInfo): Boolean {
+        return info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            info.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+            info.type == AudioDeviceInfo.TYPE_HEARING_AID ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                info.type == AudioDeviceInfo.TYPE_BLE_BROADCAST)
+    }
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         usbDacOutputManager.register()
         
         val audioAttributes = AudioAttributes.Builder()
@@ -95,7 +199,7 @@ class PlaybackService : MediaSessionService() {
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setTrackSelector(trackSelector)
-            .setAudioAttributes(audioAttributes, true)
+            .setAudioAttributes(audioAttributes, false)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .setLoadControl(loadControl)
@@ -106,7 +210,50 @@ class PlaybackService : MediaSessionService() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isCurrentlyPlaying = isPlaying
             }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (changingPlayStateFromFocus) return
+                if (playWhenReady) {
+                    if (!requestPlaybackAudioFocus()) {
+                        setPlayerPlayingFromFocus(false)
+                    }
+                } else {
+                    resumeOnFocusGain = false
+                    abandonPlaybackAudioFocus()
+                }
+            }
         })
+
+        // Seed connected Bluetooth outputs before registering callback so initial snapshot is ignored.
+        audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            ?.filter(::isBluetoothOutputDevice)
+            ?.forEach { knownBluetoothOutputIds.add(it.id) }
+        val btCallback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                var newlyAddedBt = false
+                for (device in addedDevices) {
+                    if (isBluetoothOutputDevice(device) && knownBluetoothOutputIds.add(device.id)) {
+                        newlyAddedBt = true
+                    }
+                }
+                if (newlyAddedBt &&
+                    resumeOnBluetoothEnabled &&
+                    player.mediaItemCount > 0 &&
+                    !player.isPlaying &&
+                    player.playbackState != Player.STATE_ENDED
+                ) {
+                    player.play()
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                for (device in removedDevices) {
+                    knownBluetoothOutputIds.remove(device.id)
+                }
+            }
+        }
+        btDeviceCallback = btCallback
+        audioManager?.registerAudioDeviceCallback(btCallback, Handler(Looper.getMainLooper()))
 
         usbDacOutputManager.attachPlayer(player)
 
@@ -269,6 +416,23 @@ class PlaybackService : MediaSessionService() {
         }
 
         serviceScope.launch {
+            settingsRepository.audioDuckingEnabled.collectLatest { enabled ->
+                if (audioDuckingEnabled != enabled) {
+                    audioDuckingEnabled = enabled
+                    if (hasAudioFocus) {
+                        requestPlaybackAudioFocus()
+                    }
+                }
+            }
+        }
+
+        serviceScope.launch {
+            settingsRepository.resumeOnBluetoothEnabled.collectLatest { enabled ->
+                resumeOnBluetoothEnabled = enabled
+            }
+        }
+
+        serviceScope.launch {
             settingsRepository.usbDacEnabled.collectLatest { enabled ->
                 usbDacOutputManager.setEnabled(enabled)
             }
@@ -305,7 +469,11 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         isCurrentlyPlaying = false
-        usbDacOutputManager.unregister()
+        usbDacOutputManager.detachPlayer()
+        btDeviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
+        btDeviceCallback = null
+        knownBluetoothOutputIds.clear()
+        abandonPlaybackAudioFocus()
         serviceScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         equalizerManager.release()
         mediaSession?.run {

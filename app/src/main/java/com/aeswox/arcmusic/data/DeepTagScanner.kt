@@ -48,10 +48,12 @@ object DeepTagScanner {
      * EAC-3 (Enhanced AC-3) is the primary Dolby Atmos codec in AAC/EC-3 containers.
      */
     private val DOLBY_CODECS = setOf(
-        "audio/eac3",   // EAC-3 / Dolby Atmos (primary)
-        "audio/ec-3",   // Alternate representation
-        "audio/ac3",    // Dolby Digital (AC-3)
-        "audio/ac-3"    // Alternate representation
+        "audio/eac3-joc", // Dolby Atmos (E-AC-3 JOC)
+        "audio/ec-3-joc", // Alternate Dolby Atmos JOC MIME
+        "audio/eac3",     // EAC-3 / Dolby Digital Plus
+        "audio/ec-3",     // Alternate representation
+        "audio/ac3",      // Dolby Digital (AC-3)
+        "audio/ac-3"      // Alternate representation
     )
 
     /**

@@ -1284,6 +1284,7 @@ class MainActivity : ComponentActivity() {
                                     onAudioDuckingEnabledChange = { viewModel.setAudioDuckingEnabled(it) },
                                     usbDacEnabled = usbDacEnabled,
                                     onUsbDacEnabledChange = { viewModel.setUsbDacEnabled(it) },
+                                    usbDacConnected = usbDacOutputState == com.aeswox.arcmusic.playback.UsbDacOutputManager.State.CONNECTED,
                                     usbDacStatus = when (usbDacOutputState) {
                                         com.aeswox.arcmusic.playback.UsbDacOutputManager.State.CONNECTED -> "Connected"
                                         com.aeswox.arcmusic.playback.UsbDacOutputManager.State.WAITING_FOR_DEVICE -> "Waiting"
@@ -1542,10 +1543,10 @@ class MainActivity : ComponentActivity() {
                             popEnterTransition = { NavTransitions.SheetPopEnter },
                             popExitTransition = { NavTransitions.SheetPopExit }
                         ) {
-                            val usbDacEnabled by viewModel.usbDacEnabled.collectAsState()
+                            val usbDacOutputState by viewModel.usbDacOutputState.collectAsState()
                             EqualizerScreen(
                                 onNavigateBack = { navController.popBackStack() },
-                                usbDacEnabled = usbDacEnabled
+                                usbDacEnabled = usbDacOutputState == com.aeswox.arcmusic.playback.UsbDacOutputManager.State.CONNECTED
                             )
                         }
                         composable(

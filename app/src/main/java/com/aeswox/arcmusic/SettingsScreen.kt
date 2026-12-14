@@ -61,6 +61,7 @@ fun SettingsScreen(
     onAudioDuckingEnabledChange: (Boolean) -> Unit,
     usbDacEnabled: Boolean = false,
     onUsbDacEnabledChange: (Boolean) -> Unit = {},
+    usbDacConnected: Boolean = false,
     usbDacStatus: String = "",
     onNowPlayingStyleChange: (NowPlayingStyle) -> Unit,
     onLastFmApiKeyChange: (String) -> Unit,
@@ -258,7 +259,7 @@ fun SettingsScreen(
                         SettingsItem(
                             icon = Icons.Outlined.Tune,
                             text = "Equalizer",
-                            enabled = !usbDacEnabled,
+                            enabled = !usbDacConnected,
                             onClick = onNavigateToEqualizer
                         )
                         SettingsItem(

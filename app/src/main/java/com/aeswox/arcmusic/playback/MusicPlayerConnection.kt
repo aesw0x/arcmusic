@@ -235,7 +235,8 @@ class MusicPlayerConnection @Inject constructor(
                 if (accumulatedPlayTimeMs > 0L) {
                     val timeToSave = accumulatedPlayTimeMs
                     val historyId = lastLoggedHistoryId
-                    val isNaturalAdvance = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                    val isNaturalAdvance = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
 
                     if (historyId != -1L) {
                         scope.launch(Dispatchers.IO) {
@@ -257,9 +258,10 @@ class MusicPlayerConnection @Inject constructor(
                 }
             }
 
-            // Log a new play-start for every distinct media item that begins playing
+            // Log a new play-start for every distinct media item (or Repeat-One loop), ignoring queue-edit transitions
             val trackId = mediaItem?.mediaId
-            if (!trackId.isNullOrEmpty() && trackId != lastLoggedMediaId) {
+            val isRepeatSameTrack = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+            if (!trackId.isNullOrEmpty() && (trackId != lastLoggedMediaId || isRepeatSameTrack)) {
                 lastLoggedMediaId = trackId
                 accumulatedPlayTimeMs = 0L
                 lastPlayStateChangeTimeMs = if (_isPlaying.value) System.currentTimeMillis() else 0L

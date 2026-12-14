@@ -78,7 +78,9 @@ class EqualizerManager @Inject constructor(
     private val _loudnessStrength = MutableStateFlow(prefs.getInt("loudness_strength", 300))
     val loudnessStrength: StateFlow<Int> = _loudnessStrength.asStateFlow()
 
-    val isAttached: Boolean get() = equalizer != null && currentAudioSessionId != 0
+    val isAttached: Boolean
+        get() = currentAudioSessionId != 0 &&
+            (equalizer != null || bassBoost != null || virtualizer != null || loudnessEnhancer != null)
 
     init {
         checkDeviceSupport()
@@ -101,89 +103,136 @@ class EqualizerManager @Inject constructor(
 
     // ---------- Session attachment ----------
 
+    @Synchronized
     fun attachToAudioSession(audioSessionId: Int) {
         if (audioSessionId == 0 || audioSessionId == currentAudioSessionId) return
 
-        release()
+        releaseEffects()
+        currentAudioSessionId = audioSessionId
+        syncEffects()
+    }
 
-        try {
-            // Priority 0 is the recommended standard value. Using Int.MAX_VALUE can conflict
-            // with system OEM effects on some devices.
-            equalizer = Equalizer(0, audioSessionId).apply {
-                val range = bandLevelRange
-                if (range.size >= 2) {
-                    minEqLevel = range[0]
-                    maxEqLevel = range[1]
-                }
-                enabled = _isEnabled.value && !outputDisabledByUsb
-            }
-            currentAudioSessionId = audioSessionId
-            Log.d(TAG, "EQ attached to session $audioSessionId – range: $minEqLevel to $maxEqLevel mB")
+    @Synchronized
+    private fun syncEffects() {
+        val activeSessionId = currentAudioSessionId
+        val allowEffects = activeSessionId != 0 && !outputDisabledByUsb
 
-            applyBandLevels(_bandLevels.value)
-
-            if (isBassBoostSupportedGlobal) {
+        if (allowEffects && _isEnabled.value) {
+            if (equalizer == null) {
                 try {
-                    bassBoost = BassBoost(0, audioSessionId).apply {
+                    // Priority 0 avoids conflicts with OEM/system spatializers and Atmos DSP.
+                    equalizer = Equalizer(0, activeSessionId).apply {
+                        val range = bandLevelRange
+                        if (range.size >= 2) {
+                            minEqLevel = range[0]
+                            maxEqLevel = range[1]
+                        }
+                        enabled = true
+                    }
+                    applyBandLevels(_bandLevels.value)
+                    Log.d(TAG, "EQ lazily attached to session $activeSessionId – range: $minEqLevel to $maxEqLevel mB")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to attach Equalizer for session $activeSessionId", e)
+                    runCatching { equalizer?.release() }
+                    equalizer = null
+                }
+            } else {
+                runCatching {
+                    equalizer?.enabled = true
+                    applyBandLevels(_bandLevels.value)
+                }.onFailure { Log.e(TAG, "Failed to update Equalizer", it) }
+            }
+        } else {
+            releaseSingleEffect("Equalizer", equalizer) { it.enabled = false; it.release() }
+            equalizer = null
+        }
+
+        if (allowEffects && _bassBoostEnabled.value && isBassBoostSupportedGlobal) {
+            if (bassBoost == null) {
+                try {
+                    bassBoost = BassBoost(0, activeSessionId).apply {
                         if (strengthSupported) setStrength(_bassBoostStrength.value.toShort())
-                        enabled = _bassBoostEnabled.value && !outputDisabledByUsb
+                        enabled = true
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "BassBoost attach failed: ${e.message}")
+                    runCatching { bassBoost?.release() }
+                    bassBoost = null
                 }
+            } else {
+                runCatching { bassBoost?.enabled = true }
+                    .onFailure { Log.e(TAG, "Failed to update BassBoost", it) }
             }
+        } else {
+            releaseSingleEffect("BassBoost", bassBoost) { it.enabled = false; it.release() }
+            bassBoost = null
+        }
 
-            if (isVirtualizerSupportedGlobal) {
+        if (allowEffects && _virtualizerEnabled.value && isVirtualizerSupportedGlobal) {
+            if (virtualizer == null) {
                 try {
-                    virtualizer = Virtualizer(0, audioSessionId).apply {
+                    virtualizer = Virtualizer(0, activeSessionId).apply {
                         if (strengthSupported) setStrength(_virtualizerStrength.value.toShort())
-                        enabled = _virtualizerEnabled.value && !outputDisabledByUsb
+                        enabled = true
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Virtualizer attach failed: ${e.message}")
+                    runCatching { virtualizer?.release() }
+                    virtualizer = null
                 }
+            } else {
+                runCatching { virtualizer?.enabled = true }
+                    .onFailure { Log.e(TAG, "Failed to update Virtualizer", it) }
             }
+        } else {
+            releaseSingleEffect("Virtualizer", virtualizer) { it.enabled = false; it.release() }
+            virtualizer = null
+        }
 
-            try {
-                loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
-                    setTargetGain(_loudnessStrength.value.coerceIn(0, MAX_LOUDNESS_GAIN_MB))
-                    enabled = _loudnessEnabled.value && !outputDisabledByUsb
+        if (allowEffects && _loudnessEnabled.value) {
+            if (loudnessEnhancer == null) {
+                try {
+                    loudnessEnhancer = LoudnessEnhancer(activeSessionId).apply {
+                        setTargetGain(_loudnessStrength.value.coerceIn(0, MAX_LOUDNESS_GAIN_MB))
+                        enabled = true
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "LoudnessEnhancer unavailable: ${e.message}")
+                    runCatching { loudnessEnhancer?.release() }
+                    loudnessEnhancer = null
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "LoudnessEnhancer unavailable: ${e.message}")
+            } else {
+                runCatching { loudnessEnhancer?.enabled = true }
+                    .onFailure { Log.e(TAG, "Failed to update LoudnessEnhancer", it) }
             }
+        } else {
+            releaseSingleEffect("LoudnessEnhancer", loudnessEnhancer) { it.enabled = false; it.release() }
+            loudnessEnhancer = null
+        }
+    }
 
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize audio effects for session $audioSessionId", e)
-            release()
+    private inline fun <T> releaseSingleEffect(name: String, effect: T?, releaseBlock: (T) -> Unit) {
+        if (effect != null) {
+            runCatching { releaseBlock(effect) }
+                .onFailure { Log.e(TAG, "Error releasing $name", it) }
         }
     }
 
     // ---------- EQ controls ----------
 
+    @Synchronized
     fun setEnabled(enabled: Boolean) {
         _isEnabled.value = enabled
         prefs.edit().putBoolean("eq_enabled", enabled).apply()
-        try {
-            equalizer?.enabled = enabled && !outputDisabledByUsb
-            if (enabled) applyBandLevels(_bandLevels.value)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to set EQ enabled state", e)
-        }
+        syncEffects()
     }
 
     /** Temporarily suspends app effects while USB DAC routing is selected, without changing preferences. */
+    @Synchronized
     fun setOutputDisabledByUsb(disabled: Boolean) {
         if (outputDisabledByUsb == disabled) return
         outputDisabledByUsb = disabled
-        runCatching { equalizer?.enabled = _isEnabled.value && !disabled }
-            .onFailure { Log.e(TAG, "Failed to update Equalizer for USB output", it) }
-        runCatching { bassBoost?.enabled = _bassBoostEnabled.value && !disabled }
-            .onFailure { Log.e(TAG, "Failed to update BassBoost for USB output", it) }
-        runCatching { virtualizer?.enabled = _virtualizerEnabled.value && !disabled }
-            .onFailure { Log.e(TAG, "Failed to update Virtualizer for USB output", it) }
-        runCatching { loudnessEnhancer?.enabled = _loudnessEnabled.value && !disabled }
-            .onFailure { Log.e(TAG, "Failed to update LoudnessEnhancer for USB output", it) }
+        syncEffects()
     }
 
     fun setBandLevel(uiBandIndex: Int, level: Int) {
@@ -259,12 +308,12 @@ class EqualizerManager @Inject constructor(
 
     // ---------- Bass Boost ----------
 
+    @Synchronized
     fun setBassBoostEnabled(enabled: Boolean) {
         if (!isBassBoostSupportedGlobal) return
         _bassBoostEnabled.value = enabled
         prefs.edit().putBoolean("bb_enabled", enabled).apply()
-        try { bassBoost?.enabled = enabled && !outputDisabledByUsb }
-        catch (e: Exception) { Log.e(TAG, "Failed to set BassBoost enabled", e) }
+        syncEffects()
     }
 
     fun setBassBoostStrength(strength: Int) {
@@ -279,12 +328,12 @@ class EqualizerManager @Inject constructor(
 
     // ---------- Virtualizer ----------
 
+    @Synchronized
     fun setVirtualizerEnabled(enabled: Boolean) {
         if (!isVirtualizerSupportedGlobal) return
         _virtualizerEnabled.value = enabled
         prefs.edit().putBoolean("virt_enabled", enabled).apply()
-        try { virtualizer?.enabled = enabled && !outputDisabledByUsb }
-        catch (e: Exception) { Log.e(TAG, "Failed to set Virtualizer enabled", e) }
+        syncEffects()
     }
 
     fun setVirtualizerStrength(strength: Int) {
@@ -299,11 +348,11 @@ class EqualizerManager @Inject constructor(
 
     // ---------- Loudness Enhancer ----------
 
+    @Synchronized
     fun setLoudnessEnabled(enabled: Boolean) {
         _loudnessEnabled.value = enabled
         prefs.edit().putBoolean("loudness_enabled", enabled).apply()
-        try { loudnessEnhancer?.enabled = enabled && !outputDisabledByUsb }
-        catch (e: Exception) { Log.e(TAG, "Failed to set LoudnessEnhancer enabled", e) }
+        syncEffects()
     }
 
     fun setLoudnessStrength(strength: Int) {
@@ -322,15 +371,20 @@ class EqualizerManager @Inject constructor(
 
     // ---------- Release ----------
 
-    fun release() {
-        runCatching { equalizer?.release() }.onFailure { Log.e(TAG, "Error releasing Equalizer", it) }
-        runCatching { bassBoost?.release() }.onFailure { Log.e(TAG, "Error releasing BassBoost", it) }
-        runCatching { virtualizer?.release() }.onFailure { Log.e(TAG, "Error releasing Virtualizer", it) }
-        runCatching { loudnessEnhancer?.release() }.onFailure { Log.e(TAG, "Error releasing LoudnessEnhancer", it) }
+    private fun releaseEffects() {
+        releaseSingleEffect("Equalizer", equalizer) { it.enabled = false; it.release() }
+        releaseSingleEffect("BassBoost", bassBoost) { it.enabled = false; it.release() }
+        releaseSingleEffect("Virtualizer", virtualizer) { it.enabled = false; it.release() }
+        releaseSingleEffect("LoudnessEnhancer", loudnessEnhancer) { it.enabled = false; it.release() }
         equalizer = null
         bassBoost = null
         virtualizer = null
         loudnessEnhancer = null
+    }
+
+    @Synchronized
+    fun release() {
+        releaseEffects()
         currentAudioSessionId = 0
     }
 }

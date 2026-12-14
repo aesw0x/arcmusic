@@ -64,18 +64,24 @@ class SleepTimerManager(
     }
 
     private suspend fun fadeOutAndPause() {
-        val initialVolume = player.volume
+        val restoreVolume = player.volume.takeIf { it > 0f } ?: 1f
         val fadeDuration = 3000L
         val steps = 30
         val stepDelay = fadeDuration / steps
         try {
-            for (i in steps downTo 1) {
-                player.volume = initialVolume * (i.toFloat() / steps)
-                delay(stepDelay)
+            for (i in steps downTo 0) {
+                player.volume = restoreVolume * (i.toFloat() / steps)
+                if (i > 0) delay(stepDelay)
             }
             player.pause()
+            var waitedMs = 0L
+            while (player.isPlaying && waitedMs < 200L) {
+                delay(25L)
+                waitedMs += 25L
+            }
+            delay(50L)
         } finally {
-            player.volume = initialVolume
+            player.volume = restoreVolume
         }
     }
 

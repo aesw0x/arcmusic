@@ -1777,6 +1777,12 @@ class MusicViewModel @Inject constructor(
         com.aeswox.arcmusic.prism.PrismAnalyticsEngine.isDecemberSeason()
 
     init {
+        usbDacOutputManager.register()
+        viewModelScope.launch {
+            settingsRepository.usbDacEnabled.collect { enabled ->
+                usbDacOutputManager.setEnabled(enabled)
+            }
+        }
         loadCollectionGrowth()
         
         randomPicks = repository.getRandomTracks(20).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())

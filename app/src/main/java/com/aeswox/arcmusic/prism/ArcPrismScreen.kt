@@ -100,14 +100,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import coil.compose.AsyncImage
 import com.aeswox.arcmusic.AppCornerRadius
 import com.aeswox.arcmusic.GlassCard
 import com.aeswox.arcmusic.NightOwlPersonalityCard
 import com.aeswox.arcmusic.db.entities.Track
+import com.aeswox.arcmusic.playback.extractor.CustomExtractorsFactory
 import com.aeswox.arcmusic.rememberArcIsForeground
 import com.aeswox.arcmusic.ui.animations.jellyClick
 import com.aeswox.arcmusic.ui.components.ArtistImage
@@ -120,6 +124,23 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val SLIDE_DURATION_MS = 7500
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun buildPrismPreviewPlayer(context: android.content.Context): ExoPlayer {
+    val audioAttributes = AudioAttributes.Builder()
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+        .setUsage(C.USAGE_MEDIA)
+        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_AUTO)
+        .build()
+    return ExoPlayer.Builder(context)
+        .setMediaSourceFactory(DefaultMediaSourceFactory(context, CustomExtractorsFactory()))
+        .setAudioAttributes(audioAttributes, false)
+        .build()
+        .apply {
+            repeatMode = Player.REPEAT_MODE_ONE
+            volume = 0f
+        }
+}
 
 @Composable
 fun ArcPrismScreen(
@@ -185,12 +206,7 @@ fun ArcPrismScreen(
     val slideProgress = remember { Animatable(0f) }
 
     // Dedicated lightweight soundtrack preview player
-    val previewPlayer = remember(context) {
-        ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-            volume = 0f
-        }
-    }
+    val previewPlayer = remember(context) { buildPrismPreviewPlayer(context) }
     var currentPreviewTrackId by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(previewPlayer) {
