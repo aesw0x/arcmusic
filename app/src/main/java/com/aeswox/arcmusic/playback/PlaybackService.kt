@@ -19,6 +19,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -258,9 +259,16 @@ class PlaybackService : MediaSessionService() {
         usbDacOutputManager.attachPlayer(player)
 
         val ffmpegAudioRendererIndex = (0 until player.rendererCount).firstOrNull { index ->
-            player.getRenderer(index).name == "FfmpegAudioRenderer"
+            player.getRenderer(index) is FfmpegAudioRenderer
         }
-        // Keep the new software path inert until the user explicitly enables it.
+        val ffmpegAudioRenderer = ffmpegAudioRendererIndex?.let { index ->
+            player.getRenderer(index) as? FfmpegAudioRenderer
+        }
+        // Keep the software path inert until the user explicitly enables it.
+        // DefaultRenderersFactory(PREFER) places FfmpegAudioRenderer ahead of MediaCodecAudioRenderer,
+        // so disabling it only via TrackSelector leaves MappingTrackSelector assigning Dolby tracks to
+        // FFmpeg first and then dropping them to silence. Gate format support directly as well.
+        ffmpegAudioRenderer?.setFormatSupportEnabled(false)
         ffmpegAudioRendererIndex?.let { rendererIndex ->
             trackSelector.parameters = trackSelector.buildUponParameters()
                 .setRendererDisabled(rendererIndex, true)
@@ -446,7 +454,8 @@ class PlaybackService : MediaSessionService() {
 
         serviceScope.launch {
             settingsRepository.ffmpegEac3Enabled.collectLatest { enabled ->
-                if (ffmpegAudioRendererIndex != null) {
+                if (ffmpegAudioRendererIndex != null && ffmpegAudioRenderer != null) {
+                    ffmpegAudioRenderer.setFormatSupportEnabled(enabled)
                     trackSelector.parameters = trackSelector.buildUponParameters()
                         .setRendererDisabled(ffmpegAudioRendererIndex, !enabled)
                         .build()

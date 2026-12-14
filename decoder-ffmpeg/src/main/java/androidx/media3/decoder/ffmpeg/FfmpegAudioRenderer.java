@@ -48,6 +48,8 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
   /** The default input buffer size. */
   private static final int DEFAULT_INPUT_BUFFER_SIZE = 960 * 6;
 
+  private volatile boolean formatSupportEnabled = false;
+
   public FfmpegAudioRenderer() {
     this(/* eventHandler= */ null, /* eventListener= */ null);
   }
@@ -90,8 +92,19 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
     return TAG;
   }
 
+  public void setFormatSupportEnabled(boolean enabled) {
+    this.formatSupportEnabled = enabled;
+  }
+
+  public boolean isFormatSupportEnabled() {
+    return formatSupportEnabled;
+  }
+
   @Override
   protected @C.FormatSupport int supportsFormatInternal(Format format) {
+    if (!formatSupportEnabled) {
+      return C.FORMAT_UNSUPPORTED_TYPE;
+    }
     String mimeType = Assertions.checkNotNull(format.sampleMimeType);
     if (!FfmpegLibrary.isAvailable() || !MimeTypes.isAudio(mimeType)) {
       return C.FORMAT_UNSUPPORTED_TYPE;
