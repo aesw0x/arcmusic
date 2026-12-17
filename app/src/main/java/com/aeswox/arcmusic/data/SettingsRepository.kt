@@ -64,6 +64,7 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     private val ARTIST_DELIMITERS_KEY = stringPreferencesKey("artist_delimiters")
     private val MIN_BITRATE_KBPS_KEY = intPreferencesKey("min_bitrate_kbps")
     private val LAST_SYNC_TIMESTAMP_KEY = androidx.datastore.preferences.core.longPreferencesKey("last_sync_timestamp")
+    private val LAST_MEDIA_STORE_GENERATION_KEY = androidx.datastore.preferences.core.longPreferencesKey("last_media_store_generation")
     private val NOW_PLAYING_STYLE_KEY = stringPreferencesKey("now_playing_style")
 
     private val CANVAS_ENABLED_KEY = booleanPreferencesKey("canvas_enabled")
@@ -431,6 +432,19 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     /** Epoch-ms timestamp of the last successful scan. 0 = never synced (full scan). */
     val lastSyncTimestamp: Flow<Long> = context.dataStore.data.map {
         it[LAST_SYNC_TIMESTAMP_KEY] ?: 0L
+    }
+
+    /** Last MediaStore generation snapshot recorded during a library sync. 0 = unknown. */
+    val lastMediaStoreGeneration: Flow<Long> = context.dataStore.data.map {
+        it[LAST_MEDIA_STORE_GENERATION_KEY] ?: 0L
+    }
+
+    suspend fun getLastMediaStoreGeneration(): Long {
+        return context.dataStore.data.map { it[LAST_MEDIA_STORE_GENERATION_KEY] ?: 0L }.first()
+    }
+
+    suspend fun setLastMediaStoreGeneration(generation: Long) {
+        context.dataStore.edit { it[LAST_MEDIA_STORE_GENERATION_KEY] = generation }
     }
 
     suspend fun setAutoScanOnStartup(value: Boolean) {

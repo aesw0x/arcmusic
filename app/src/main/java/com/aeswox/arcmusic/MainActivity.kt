@@ -415,6 +415,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+
+            LaunchedEffect(isSplashDismissed, hasCompletedOnboarding) {
+                if (isSplashDismissed && hasCompletedOnboarding == true) {
+                    viewModel.scheduleSilentStartupSync()
+                }
+            }
             
             androidx.activity.compose.BackHandler(enabled = updateResult != null && downloadState == com.aeswox.arcmusic.updater.DownloadState.Idle) {
                 updateResult = null

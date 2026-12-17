@@ -118,7 +118,11 @@ class MediaScannerService : Service() {
                 kotlinx.coroutines.delay(30_000L)
             }
 
+            var shouldTriggerEnrichment = !incrementalOnly
             try {
+                val scanStartMs = System.currentTimeMillis()
+                val generationBeforeScan = repository.getExternalMediaStoreGeneration()
+
                 val minDurMs       = settingsRepository.minSongDurationSec.first() * 1000L
                 val minTracks      = settingsRepository.minTracksPerAlbum.first()
                 val excluded       = settingsRepository.excludedFolders.first()
@@ -149,8 +153,17 @@ class MediaScannerService : Service() {
                     updateNotificationProgress(phase, current, total)
                 }
 
-                // Save the scan timestamp so future INCREMENTAL scans skip unchanged files
-                settingsRepository.setLastSyncTimestamp(System.currentTimeMillis())
+                if (result.trackCount > 0) {
+                    shouldTriggerEnrichment = true
+                }
+
+                // Save buffered scan start watermark & MediaStore generation for future incremental syncs
+                settingsRepository.setLastSyncTimestamp(
+                    com.aeswox.arcmusic.db.computeSyncWatermarkMs(scanStartMs)
+                )
+                if (targetFolder == null && generationBeforeScan != null) {
+                    settingsRepository.setLastMediaStoreGeneration(generationBeforeScan)
+                }
 
                 mediaScannerManager.updateResult(result)
                 mediaScannerManager.updateProgress(
@@ -160,14 +173,16 @@ class MediaScannerService : Service() {
                     total = result.trackCount,
                     isCompleted = true
                 )
-                scanLogger.i("performScan() COMPLETED: tracks=${result.trackCount} albums=${result.albumCount} artists=${result.artistCount}")
+                scanLogger.i("performScan() COMPLETED: tracks=${result.trackCount} deleted=${result.deletedCount} albums=${result.albumCount} artists=${result.artistCount}")
                 scanLogger.i("  If the new file is NOT reflected, check DROPPED lines in scanner log above.")
             } catch (e: Exception) {
                 mediaScannerManager.updateResult(null)
                 mediaScannerManager.updateProgress(isRunning = false, isCompleted = false)
                 scanLogger.e("performScan() FAILED: ${e.message}")
             } finally {
-                runCatching { startService(Intent(this@MediaScannerService, MetadataEnrichmentService::class.java)) }
+                if (shouldTriggerEnrichment) {
+                    runCatching { startService(Intent(this@MediaScannerService, MetadataEnrichmentService::class.java)) }
+                }
                 ServiceCompat.stopForeground(this@MediaScannerService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -180,6 +195,9 @@ class MediaScannerService : Service() {
 
         serviceScope.launch {
             try {
+                val scanStartMs = System.currentTimeMillis()
+                val generationBeforeScan = repository.getExternalMediaStoreGeneration()
+
                 val minDurMs       = settingsRepository.minSongDurationSec.first() * 1000L
                 val minTracks      = settingsRepository.minTracksPerAlbum.first()
                 val excluded       = settingsRepository.excludedFolders.first()
@@ -200,8 +218,13 @@ class MediaScannerService : Service() {
                     updateNotificationProgress(phase, current, total)
                 }
 
-                // Reset the sync timestamp so the next scan starts fully fresh
-                settingsRepository.setLastSyncTimestamp(System.currentTimeMillis())
+                // Reset the sync watermark & MediaStore generation so the next scan starts accurately
+                settingsRepository.setLastSyncTimestamp(
+                    com.aeswox.arcmusic.db.computeSyncWatermarkMs(scanStartMs)
+                )
+                if (generationBeforeScan != null) {
+                    settingsRepository.setLastMediaStoreGeneration(generationBeforeScan)
+                }
 
                 mediaScannerManager.updateResult(result)
                 mediaScannerManager.updateProgress(

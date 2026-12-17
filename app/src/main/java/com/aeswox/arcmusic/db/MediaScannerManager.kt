@@ -25,6 +25,10 @@ class MediaScannerManager @Inject constructor() {
     private val _scanResult = MutableStateFlow<ScanResult?>(null)
     val scanResult: StateFlow<ScanResult?> = _scanResult.asStateFlow()
 
+    private val startupSyncScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun tryMarkStartupSyncScheduled(): Boolean = startupSyncScheduled.compareAndSet(false, true)
+
     fun updateProgress(
         isRunning: Boolean = _scanProgress.value.isRunning,
         phase: ScanPhase = _scanProgress.value.phase,

@@ -281,7 +281,7 @@ fun MediaManagementScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(text = "Quick Sync", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                text = "Only picks up new or changed files since last scan",
+                                text = "Syncs new, changed, or deleted files since last scan",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -405,7 +405,7 @@ fun MediaManagementScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(text = "Scan on App Start", style = MaterialTheme.typography.bodyLarge)
                                 Text(
-                                    text = "Automatically scan when you open the app.",
+                                    text = "Silently sync new or deleted songs shortly after launch.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

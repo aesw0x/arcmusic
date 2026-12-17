@@ -279,30 +279,45 @@ class MediaStoreScanner @Inject constructor(
         tracks
     }
 
+    fun getExternalGeneration(): Long? = runCatching {
+        MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL)
+    }.getOrNull()
+
     /**
-     * Returns all MediaStore audio IDs currently visible to the app.
+     * Returns all MediaStore audio IDs currently visible to the app, or null if MediaStore
+     * could not be queried (e.g. missing permission or null cursor).
      * Used by MusicRepository to detect deleted songs (DB entries with no MediaStore counterpart).
      */
-    fun getAllMediaStoreIds(): Set<Long> {
-        val ids = mutableSetOf<Long>()
+    fun getAllMediaStoreIds(): Set<Long>? {
         val projection = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DATA)
         // Use same IS_MUSIC-free selection so we match what scanAudioFiles returns
         val selection = "COALESCE(${MediaStore.Audio.Media.TITLE}, '') != '' AND " +
                         "${MediaStore.Audio.Media.DATA} IS NOT NULL"
 
-        context.contentResolver.query(
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            null,
-            null
-        )?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-            while (cursor.moveToNext()) {
-                ids.add(cursor.getLong(idCol))
+        return try {
+            val cursor = context.contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                null,
+                null
+            ) ?: return null
+
+            cursor.use { c ->
+                val ids = mutableSetOf<Long>()
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                while (c.moveToNext()) {
+                    ids.add(c.getLong(idCol))
+                }
+                ids
             }
+        } catch (e: SecurityException) {
+            scanLogger.w("getAllMediaStoreIds() permission denied: ${e.message}")
+            null
+        } catch (e: Exception) {
+            scanLogger.w("getAllMediaStoreIds() failed: ${e.message}")
+            null
         }
-        return ids
     }
 
     fun getFoldersContainingAudio(): List<String> {

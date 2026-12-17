@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import com.aeswox.arcmusic.utils.ArtistUtils
 import coil.imageLoader
@@ -48,6 +49,7 @@ class MusicRepository(
     
     private val inFlightGapsFetches = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Triple<List<com.aeswox.arcmusic.MissingContentItem>, List<com.aeswox.arcmusic.MissingContentItem>, List<com.aeswox.arcmusic.MissingContentItem>>?>>()
     private val fetchMissingArtworkMutex = Mutex()
+    private val scanMutex = Mutex()
     private var lastFmApiKeyCache: String? = null
     
     // Extracted to avoid severe reflection penalty in loops
@@ -148,6 +150,12 @@ class MusicRepository(
         return mediaStoreScanner.getFoldersContainingAudio()
     }
 
+    fun getExternalMediaStoreGeneration(): Long? = mediaStoreScanner.getExternalGeneration()
+
+    suspend fun getLocalTrackCount(): Int = withContext(Dispatchers.IO) {
+        trackDao.getAllTracks().first().count { it.source == TrackSource.LOCAL }
+    }
+
     suspend fun scanMediaStore(
         minDurationMs: Long = 0L,
         minTracksPerAlbum: Int = 1,
@@ -156,27 +164,89 @@ class MusicRepository(
         sinceTimestampSec: Long = 0L,
         minBitrateKbps: Int = 0,
         augmentMetadata: Boolean = true,
+        checkDeletions: Boolean = (targetFolder == null),
         onProgress: (ScanPhase, Int, Int) -> Unit = { _, _, _ -> }
     ): ScanResult = withContext(Dispatchers.IO) {
-        val processingSemaphore = kotlinx.coroutines.sync.Semaphore(4)
+        scanMutex.withLock {
+            scanMediaStoreUnlocked(
+                minDurationMs = minDurationMs,
+                minTracksPerAlbum = minTracksPerAlbum,
+                excludedFolders = excludedFolders,
+                targetFolder = targetFolder,
+                sinceTimestampSec = sinceTimestampSec,
+                minBitrateKbps = minBitrateKbps,
+                augmentMetadata = augmentMetadata,
+                checkDeletions = checkDeletions,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    /**
+     * Runs a silent incremental + deletion sync for app startup without touching foreground
+     * service notifications or progress UI. Returns null immediately if a scan is already running.
+     */
+    suspend fun runSilentStartupSync(
+        minDurationMs: Long = 0L,
+        minTracksPerAlbum: Int = 1,
+        excludedFolders: List<String> = emptyList(),
+        sinceTimestampSec: Long = 0L,
+        minBitrateKbps: Int = 0,
+        augmentMetadata: Boolean = true
+    ): ScanResult? = withContext(Dispatchers.IO) {
+        if (!scanMutex.tryLock()) return@withContext null
+        try {
+            scanMediaStoreUnlocked(
+                minDurationMs = minDurationMs,
+                minTracksPerAlbum = minTracksPerAlbum,
+                excludedFolders = excludedFolders,
+                targetFolder = null,
+                sinceTimestampSec = sinceTimestampSec,
+                minBitrateKbps = minBitrateKbps,
+                augmentMetadata = augmentMetadata,
+                checkDeletions = true,
+                onProgress = { _, _, _ -> }
+            )
+        } finally {
+            scanMutex.unlock()
+        }
+    }
+
+    private suspend fun scanMediaStoreUnlocked(
+        minDurationMs: Long = 0L,
+        minTracksPerAlbum: Int = 1,
+        excludedFolders: List<String> = emptyList(),
+        targetFolder: String? = null,
+        sinceTimestampSec: Long = 0L,
+        minBitrateKbps: Int = 0,
+        augmentMetadata: Boolean = true,
+        checkDeletions: Boolean = (targetFolder == null),
+        onProgress: (ScanPhase, Int, Int) -> Unit = { _, _, _ -> }
+    ): ScanResult {
+        val processingSemaphore = Semaphore(4)
+        val isIncremental = sinceTimestampSec > 0L
+        val isFullLibraryScan = !isIncremental && targetFolder == null
+
+        // Load existing tracks once upfront for deletion diffing, album counts, and unchanged checks.
+        val existingTracks = trackDao.getAllTracks().first().associateBy { it.id }
 
         // ── PHASE 0: Deletion diff ─────────────────────────────────────────────
-        // Only run deletion diff on FULL scans (sinceTimestampSec == 0) or when
-        // no target folder is set — incremental scans only add/update, not delete.
-        if (sinceTimestampSec == 0L && targetFolder == null) {
+        val staleIds = if (checkDeletions && targetFolder == null) {
             onProgress(ScanPhase.FETCHING_MEDIASTORE, 0, 0)
-            val mediaStoreIds = mediaStoreScanner.getAllMediaStoreIds().map { it.toString() }.toSet()
-            val dbIds = trackDao.getAllTracks().first()
+            val mediaStoreIds = mediaStoreScanner.getAllMediaStoreIds()
+            val dbLocalIds = existingTracks.values
                 .filter { it.source == TrackSource.LOCAL }
                 .map { it.id }
                 .toSet()
-
-            val staleIds = dbIds - mediaStoreIds
-            if (staleIds.isNotEmpty()) {
-                staleIds.chunked(500).forEach { batch ->
-                    trackDao.deleteTracks(batch)
+            computeStaleLocalTrackIds(dbLocalIds, mediaStoreIds).also { stale ->
+                if (stale.isNotEmpty()) {
+                    stale.chunked(500).forEach { batch ->
+                        trackDao.deleteTracks(batch)
+                    }
                 }
             }
+        } else {
+            emptySet()
         }
 
         // ── PHASE 1: Fetch from MediaStore ─────────────────────────────────────
@@ -195,26 +265,42 @@ class MusicRepository(
             }
         }
 
-        // Build album → trackCount map for minTracksPerAlbum check
-        val albumTrackCounts = scannedTracks.groupingBy { it.album }.eachCount()
-        val allowedAlbums = albumTrackCounts
-            .filter { it.value >= minTracksPerAlbum.coerceAtLeast(1) }.keys
+        // Fast no-op exit for incremental syncs when nothing was added, modified, or deleted
+        if (isIncremental && scannedTracks.isEmpty() && staleIds.isEmpty()) {
+            onProgress(ScanPhase.COMPLETING, 0, 0)
+            return ScanResult(0, 0, 0, 0)
+        }
+
+        // Build full-library album track counts for minTracksPerAlbum filtering
+        val filterResult = computeAllowedAlbumsAndCounts(
+            existingTracks = existingTracks,
+            staleIds = staleIds,
+            scannedTracks = scannedTracks,
+            minTracksPerAlbum = minTracksPerAlbum,
+            isIncrementalOrPartial = isIncremental || targetFolder != null
+        )
 
         val filteredTracks = if (minTracksPerAlbum > 1) {
-            scannedTracks.filter { it.album in allowedAlbums }
-        } else scannedTracks
+            scannedTracks.filter { it.album in filterResult.allowedAlbums }
+        } else {
+            scannedTracks
+        }
 
-        // Fetch existing DB state for merging user data and unchanged detection
-        val existingTracks  = trackDao.getAllTracks().first().associateBy { it.id }
+        if (isIncremental && filteredTracks.isEmpty() && staleIds.isEmpty()) {
+            onProgress(ScanPhase.COMPLETING, 0, 0)
+            return ScanResult(0, 0, 0, 0)
+        }
+
         val existingAlbums  = albumDao.getAllAlbums().first().associateBy { it.title }
-        val existingArtists = artistDao.getAllArtists().first().associateBy { it.id }
+        val existingArtists = artistDao.getAllArtists().first()
+        val existingArtistsById = existingArtists.associateBy { it.id }
 
         // ── PHASE 2: Process tracks in parallel ────────────────────────────────
         val filteredTotal = filteredTracks.size
         onProgress(ScanPhase.PROCESSING_FILES, 0, filteredTotal)
 
         val processedCounter = java.util.concurrent.atomic.AtomicInteger(0)
-        val tracks = kotlinx.coroutines.coroutineScope {
+        val tracks = coroutineScope {
             filteredTracks.chunked(200).flatMap { chunk ->
                 chunk.map { scanned ->
                     async {
@@ -271,7 +357,7 @@ class MusicRepository(
                                 canvasUrl     = existing?.canvasUrl,
                                 canvasSyncedAt = existing?.canvasSyncedAt ?: 0L,
                                 // ── Explicit: Deep scan first, then existing DB, then MediaStore hint ──
-                                isExplicit    = deepScan?.isExplicit?.takeIf { it } 
+                                isExplicit    = deepScan?.isExplicit?.takeIf { it }
                                     ?: existing?.isExplicit
                                     ?: if (scanned.isExplicit == true) true else null
                             )
@@ -281,18 +367,46 @@ class MusicRepository(
             }
         }
 
-        val albums = filteredTracks.distinctBy { it.album }.map { it ->
-            val existing = existingAlbums[it.album]
+        val catalogDiff = computePostScanCatalogDiff(
+            existingTracks = existingTracks,
+            existingAlbums = existingAlbums,
+            existingArtists = existingArtists,
+            staleTrackIds = staleIds,
+            processedTracks = tracks,
+            isFullLibraryScan = isFullLibraryScan,
+            shouldPruneOrphans = isFullLibraryScan || staleIds.isNotEmpty(),
+            splitArtists = ArtistUtils::splitArtists
+        )
+
+        val scannedAlbumsByTitle = filteredTracks.distinctBy { it.album }.map { scanned ->
+            val existing = existingAlbums[scanned.album]
             Album(
-                id         = it.album,
-                title      = it.album,
-                artist     = it.albumArtist,
+                id         = scanned.album,
+                title      = scanned.album,
+                artist     = scanned.albumArtist,
                 year       = 0,
-                artworkUri = existing?.artworkUri ?: it.artworkUri,
-                trackCount = albumTrackCounts[it.album] ?: 0,
+                artworkUri = existing?.artworkUri ?: scanned.artworkUri,
+                trackCount = catalogDiff.updatedAlbumTrackCounts[scanned.album] ?: 0,
                 isFavorite = existing?.isFavorite ?: false
             )
         }
+
+        val upsertedAlbumTitles = scannedAlbumsByTitle.mapTo(HashSet()) { it.title }
+        val affectedAlbumTitles = buildSet {
+            staleIds.forEach { staleId -> existingTracks[staleId]?.album?.let(::add) }
+            tracks.forEach { track ->
+                existingTracks[track.id]?.album?.let { oldAlbum ->
+                    if (oldAlbum != track.album) add(oldAlbum)
+                }
+            }
+        }
+        val decrementedAlbums = affectedAlbumTitles.mapNotNull { albumTitle ->
+            if (albumTitle in upsertedAlbumTitles) return@mapNotNull null
+            val existing = existingAlbums[albumTitle] ?: return@mapNotNull null
+            val newCount = catalogDiff.updatedAlbumTrackCounts[albumTitle] ?: 0
+            if (newCount <= 0 || existing.trackCount == newCount) null else existing.copy(trackCount = newCount)
+        }
+        val albumsToUpsert = scannedAlbumsByTitle + decrementedAlbums
 
         val artists = filteredTracks.flatMap {
             ArtistUtils.splitArtists(it.artist) + ArtistUtils.splitArtists(it.albumArtist)
@@ -300,7 +414,7 @@ class MusicRepository(
             .filter { it.isNotEmpty() }
             .distinct()
             .map {
-                val existing = existingArtists[it]
+                val existing = existingArtistsById[it]
                 Artist(
                     id                        = it,
                     name                      = it,
@@ -314,50 +428,58 @@ class MusicRepository(
             }
 
         onProgress(ScanPhase.SAVING_TO_DATABASE, filteredTotal, filteredTotal)
-        trackDao.insertTracks(tracks)
-        albumDao.insertAlbums(albums)
-        artistDao.insertArtists(artists)
+        if (tracks.isNotEmpty()) {
+            trackDao.insertTracks(tracks)
+        }
+        if (albumsToUpsert.isNotEmpty()) {
+            albumDao.insertAlbums(albumsToUpsert)
+        }
+        if (artists.isNotEmpty()) {
+            artistDao.insertArtists(artists)
+        }
 
         // ── Prune orphaned albums & artists ────────────────────────────────────
-        // After a full scan the only valid albums/artists are those derived from
-        // filteredTracks. Anything still in the DB that isn't in those sets is a
-        // ghost left over from deleted songs — remove them now.
-        if (sinceTimestampSec == 0L && targetFolder == null) {
-            val liveAlbumTitles = albums.map { it.title }.toSet()
-            val staleAlbums = albumDao.getAllAlbums().first()
-                .map { it.title }
-                .filter { it !in liveAlbumTitles }
-            if (staleAlbums.isNotEmpty()) {
-                staleAlbums.chunked(500).forEach { albumDao.deleteAlbums(it) }
-            }
-
-            val liveArtistIds = artists.map { it.id }.toSet()
-            val staleArtists = artistDao.getAllArtists().first()
-                .map { it.name }
-                .filter { it !in liveArtistIds }
-            if (staleArtists.isNotEmpty()) {
-                staleArtists.chunked(500).forEach { artistDao.deleteArtists(it) }
-            }
+        if (catalogDiff.staleAlbumTitles.isNotEmpty()) {
+            catalogDiff.staleAlbumTitles.chunked(500).forEach { albumDao.deleteAlbums(it) }
+        }
+        if (catalogDiff.staleArtistNames.isNotEmpty()) {
+            catalogDiff.staleArtistNames.chunked(500).forEach { artistDao.deleteArtists(it) }
         }
 
         // ── PHASE 3: Embedded lyrics scan ─────────────────────────────────────
-        onProgress(ScanPhase.SCANNING_LYRICS, 0, tracks.size)
-        val missingLyricsTracks = trackDao.getTracksMissingLyrics().first()
-        missingLyricsTracks.forEachIndexed { i, track ->
-            if (i % 10 == 0) onProgress(ScanPhase.SCANNING_LYRICS, i, missingLyricsTracks.size)
-            val hasLocal = lyricsRepository.hasLocalOrEmbeddedLyrics(track)
-            if (hasLocal) {
-                trackDao.updateLyricsStatus(track.id, true, System.currentTimeMillis())
+        if (isIncremental) {
+            val newTracksMissingLyrics = tracks.filter { !it.hasLyrics }
+            if (newTracksMissingLyrics.isNotEmpty()) {
+                onProgress(ScanPhase.SCANNING_LYRICS, 0, newTracksMissingLyrics.size)
+                newTracksMissingLyrics.forEachIndexed { i, track ->
+                    if (i % 10 == 0) onProgress(ScanPhase.SCANNING_LYRICS, i, newTracksMissingLyrics.size)
+                    val hasLocal = lyricsRepository.hasLocalOrEmbeddedLyrics(track)
+                    if (hasLocal) {
+                        trackDao.updateLyricsStatus(track.id, true, System.currentTimeMillis())
+                    }
+                }
+            }
+        } else {
+            onProgress(ScanPhase.SCANNING_LYRICS, 0, tracks.size)
+            val missingLyricsTracks = trackDao.getTracksMissingLyrics().first()
+            missingLyricsTracks.forEachIndexed { i, track ->
+                if (i % 10 == 0) onProgress(ScanPhase.SCANNING_LYRICS, i, missingLyricsTracks.size)
+                val hasLocal = lyricsRepository.hasLocalOrEmbeddedLyrics(track)
+                if (hasLocal) {
+                    trackDao.updateLyricsStatus(track.id, true, System.currentTimeMillis())
+                }
             }
         }
 
         // ── PHASE 4: Missing artwork (background) ─────────────────────────────
-        backgroundScope.launch {
-            try { fetchMissingArtwork() } catch (e: Exception) { /* non-fatal */ }
+        if (!isIncremental || tracks.isNotEmpty()) {
+            backgroundScope.launch {
+                try { fetchMissingArtwork() } catch (e: Exception) { /* non-fatal */ }
+            }
         }
 
         onProgress(ScanPhase.COMPLETING, filteredTotal, filteredTotal)
-        ScanResult(tracks.size, albums.size, artists.size)
+        return ScanResult(tracks.size, albumsToUpsert.size, artists.size, staleIds.size)
     }
 
     /**
@@ -371,34 +493,37 @@ class MusicRepository(
         minBitrateKbps: Int = 0,
         onProgress: (ScanPhase, Int, Int) -> Unit = { _, _, _ -> }
     ): ScanResult = withContext(Dispatchers.IO) {
-        onProgress(ScanPhase.CLEARING_DATABASE, 0, 0)
+        scanMutex.withLock {
+            onProgress(ScanPhase.CLEARING_DATABASE, 0, 0)
 
-        // Backup playlist tracks before wiping to preserve them
-        val playlistTracksBackup = playlistDao.getAllPlaylistTracks()
+            // Backup playlist tracks before wiping to preserve them
+            val playlistTracksBackup = playlistDao.getAllPlaylistTracks()
 
-        trackDao.deleteAllTracks()
-        albumDao.deleteAllAlbums()
-        artistDao.deleteAllArtists()
+            trackDao.deleteAllTracks()
+            albumDao.deleteAllAlbums()
+            artistDao.deleteAllArtists()
 
-        val result = scanMediaStore(
-            minDurationMs      = minDurationMs,
-            minTracksPerAlbum  = minTracksPerAlbum,
-            excludedFolders    = excludedFolders,
-            minBitrateKbps     = minBitrateKbps,
-            sinceTimestampSec  = 0L, // Always full scan on rebuild
-            onProgress         = onProgress
-        )
+            val result = scanMediaStoreUnlocked(
+                minDurationMs      = minDurationMs,
+                minTracksPerAlbum  = minTracksPerAlbum,
+                excludedFolders    = excludedFolders,
+                minBitrateKbps     = minBitrateKbps,
+                sinceTimestampSec  = 0L, // Always full scan on rebuild
+                checkDeletions     = false, // Tables were just cleared
+                onProgress         = onProgress
+            )
 
-        // Restore playlist tracks for tracks that still exist
-        if (playlistTracksBackup.isNotEmpty()) {
-            val currentTracks = trackDao.getAllTracks().first().map { it.id }.toSet()
-            val validPlaylistTracks = playlistTracksBackup.filter { it.trackId in currentTracks }
-            if (validPlaylistTracks.isNotEmpty()) {
-                playlistDao.insertPlaylistTracks(validPlaylistTracks)
+            // Restore playlist tracks for tracks that still exist
+            if (playlistTracksBackup.isNotEmpty()) {
+                val currentTracks = trackDao.getAllTracks().first().map { it.id }.toSet()
+                val validPlaylistTracks = playlistTracksBackup.filter { it.trackId in currentTracks }
+                if (validPlaylistTracks.isNotEmpty()) {
+                    playlistDao.insertPlaylistTracks(validPlaylistTracks)
+                }
             }
-        }
 
-        result
+            result
+        }
     }
     
     suspend fun logPlayStart(trackId: String): Long = withContext(Dispatchers.IO) {
@@ -1367,7 +1492,7 @@ class MusicRepository(
     }
 }
 
-data class ScanResult(val trackCount: Int, val albumCount: Int, val artistCount: Int)
+data class ScanResult(val trackCount: Int, val albumCount: Int, val artistCount: Int, val deletedCount: Int = 0)
 
 enum class ScanPhase {
     CLEARING_DATABASE,

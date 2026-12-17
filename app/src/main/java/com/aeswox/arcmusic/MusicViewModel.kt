@@ -2488,6 +2488,97 @@ $catalog"""
         }
     }
 
+    /**
+     * Schedules a one-shot silent background sync after cold launch UI settles.
+     * Runs entirely in a background coroutine (no ForegroundService or progress UI) and exits
+     * early when MediaStore generation is unchanged.
+     */
+    fun scheduleSilentStartupSync() {
+        if (!mediaScannerManager.tryMarkStartupSyncScheduled()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                // Wait until after splash, first frames, and initial home screen settle
+                kotlinx.coroutines.delay(4_000L)
+
+                if (!settingsRepository.autoScanOnStartup.first()) return@launch
+                if (!hasAudioReadPermission()) return@launch
+
+                if (settingsRepository.deferScanDuringPlayback.first() &&
+                    com.aeswox.arcmusic.playback.PlaybackService.isCurrentlyPlaying) {
+                    scanLogger.i("Silent startup sync deferred 30s because playback is active")
+                    kotlinx.coroutines.delay(30_000L)
+                    if (!settingsRepository.autoScanOnStartup.first() || !hasAudioReadPermission()) return@launch
+                }
+
+                if (mediaScannerManager.scanProgress.value.isRunning) return@launch
+
+                val lastSyncMs = settingsRepository.getLastSyncTimestamp()
+                val lastGen = settingsRepository.getLastMediaStoreGeneration()
+                if (lastSyncMs == 0L && repository.getLocalTrackCount() == 0) {
+                    scanLogger.i("Silent startup sync skipped: library not initialized yet")
+                    return@launch
+                }
+
+                val currentGen = repository.getExternalMediaStoreGeneration()
+                if (com.aeswox.arcmusic.db.shouldSkipStartupSyncForGeneration(currentGen, lastGen, lastSyncMs)) {
+                    scanLogger.i("Silent startup sync skipped: MediaStore generation unchanged ($currentGen)")
+                    return@launch
+                }
+
+                val scanStartMs = System.currentTimeMillis()
+                val minDurMs = settingsRepository.minSongDurationSec.first() * 1000L
+                val minTracks = settingsRepository.minTracksPerAlbum.first()
+                val excluded = settingsRepository.excludedFolders.first()
+                val minBitrateKbps = settingsRepository.minBitrateKbps.first()
+                val augmentMeta = settingsRepository.augmentMetadataFromTags.first()
+                val sinceSec = if (lastSyncMs > 0L) lastSyncMs / 1000L else 0L
+
+                val result = repository.runSilentStartupSync(
+                    minDurationMs = minDurMs,
+                    minTracksPerAlbum = minTracks,
+                    excludedFolders = excluded,
+                    sinceTimestampSec = sinceSec,
+                    minBitrateKbps = minBitrateKbps,
+                    augmentMetadata = augmentMeta
+                ) ?: return@launch
+
+                settingsRepository.setLastSyncTimestamp(
+                    com.aeswox.arcmusic.db.computeSyncWatermarkMs(scanStartMs)
+                )
+                if (currentGen != null) {
+                    settingsRepository.setLastMediaStoreGeneration(currentGen)
+                }
+
+                scanLogger.i(
+                    "Silent startup sync completed: addedOrUpdated=${result.trackCount}, deleted=${result.deletedCount}"
+                )
+                if (result.trackCount > 0) {
+                    runCatching {
+                        context.startService(
+                            android.content.Intent(context, com.aeswox.arcmusic.playback.MetadataEnrichmentService::class.java)
+                        )
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                scanLogger.w("Silent startup sync failed safely: ${t.message}")
+            }
+        }
+    }
+
+    private fun hasAudioReadPermission(): Boolean {
+        val permission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            android.Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            android.Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            permission
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
     fun setCoilDiskCacheLimitMb(value: Int) {
         viewModelScope.launch { settingsRepository.setCoilDiskCacheLimitMb(value) }
     }
