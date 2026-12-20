@@ -10,6 +10,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.isEmpty
@@ -26,6 +29,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.ui.AspectRatioFrameLayout
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -42,7 +46,8 @@ fun CanvasArtworkPlayer(
     isPlaying: Boolean,
     cacheDataSourceFactory: CacheDataSource.Factory? = null,
     modifier: Modifier = Modifier,
-    onCanvasColorExtracted: ((Color) -> Unit)? = null
+    onCanvasColorExtracted: ((Color) -> Unit)? = null,
+    onCanvasFrameExtracted: ((Color, ImageBitmap) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -53,48 +58,95 @@ fun CanvasArtworkPlayer(
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
     val latestOnCanvasColorExtracted by rememberUpdatedState(onCanvasColorExtracted)
+    val latestOnCanvasFrameExtracted by rememberUpdatedState(onCanvasFrameExtracted)
 
     LaunchedEffect(url, firstFrameRendered) {
         if (firstFrameRendered) {
             kotlinx.coroutines.delay(100)
             isVideoReady = true
-            
+
             // Wait a bit more for a representative frame beyond the fade-in
             kotlinx.coroutines.delay(300)
-            textureViewRef?.let { tv ->
-                var bitmap: android.graphics.Bitmap? = null
-                try {
-                    bitmap = tv.getBitmap(100, 100)
-                    if (bitmap != null) {
-                        val sampledBitmap = bitmap
-                        withContext(Dispatchers.Default) {
-                            try {
-                                var rSum = 0L; var gSum = 0L; var bSum = 0L
-                                val pixels = IntArray(sampledBitmap.width * sampledBitmap.height)
-                                sampledBitmap.getPixels(pixels, 0, sampledBitmap.width, 0, 0, sampledBitmap.width, sampledBitmap.height)
-                                pixels.forEach { px ->
-                                    rSum += android.graphics.Color.red(px)
-                                    gSum += android.graphics.Color.green(px)
-                                    bSum += android.graphics.Color.blue(px)
-                                }
-                                val count = pixels.size.toLong().coerceAtLeast(1L)
-                                val avgColor = Color(
-                                    red   = (rSum / count).toInt().coerceIn(0, 255),
-                                    green = (gSum / count).toInt().coerceIn(0, 255),
-                                    blue  = (bSum / count).toInt().coerceIn(0, 255)
-                                )
-                                withContext(Dispatchers.Main) {
-                                    latestOnCanvasColorExtracted?.invoke(avgColor)
-                                }
-                            } finally {
-                                sampledBitmap.recycle()
-                            }
-                        }
-                    }
+            val tv = textureViewRef ?: return@LaunchedEffect
+
+            suspend fun captureCanvasFrame(view: TextureView): Pair<Color, android.graphics.Bitmap>? {
+                val bmp = try {
+                    view.getBitmap(128, 128)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
-                    bitmap?.recycle()
-                    android.util.Log.e("CanvasArtworkPlayer", "Failed to extract canvas color", e)
+                    android.util.Log.e("CanvasArtworkPlayer", "Failed to capture canvas frame", e)
+                    null
+                } ?: return null
+
+                return try {
+                    val avgColor = withContext(Dispatchers.Default) {
+                        val w = bmp.width
+                        val h = bmp.height
+                        if (w <= 0 || h <= 0) return@withContext null
+                        // Match ArcNowPlayingScreen's static artwork sampling (bottom 20% strip)
+                        val stripTop = (h * 0.80f).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+                        val stripHeight = (h - stripTop).coerceAtLeast(1)
+                        val pixels = IntArray(w * stripHeight)
+                        bmp.getPixels(pixels, 0, w, 0, stripTop, w, stripHeight)
+                        var rSum = 0L; var gSum = 0L; var bSum = 0L
+                        for (px in pixels) {
+                            rSum += android.graphics.Color.red(px)
+                            gSum += android.graphics.Color.green(px)
+                            bSum += android.graphics.Color.blue(px)
+                        }
+                        val count = pixels.size.toLong().coerceAtLeast(1L)
+                        Color(
+                            red = (rSum / count).toInt().coerceIn(0, 255),
+                            green = (gSum / count).toInt().coerceIn(0, 255),
+                            blue = (bSum / count).toInt().coerceIn(0, 255)
+                        )
+                    }
+                    if (avgColor == null) {
+                        bmp.recycle()
+                        null
+                    } else {
+                        avgColor to bmp
+                    }
+                } catch (ce: CancellationException) {
+                    bmp.recycle()
+                    throw ce
+                } catch (e: Exception) {
+                    bmp.recycle()
+                    android.util.Log.e("CanvasArtworkPlayer", "Failed to sample canvas frame", e)
+                    null
                 }
+            }
+
+            var selected: Pair<Color, android.graphics.Bitmap>? = null
+            try {
+                selected = captureCanvasFrame(tv)
+                if (selected != null && selected.first.luminance() < 0.03f) {
+                    kotlinx.coroutines.delay(700)
+                    val retry = captureCanvasFrame(tv)
+                    if (retry != null) {
+                        selected.second.recycle()
+                        selected = retry
+                    }
+                }
+
+                val result = selected ?: return@LaunchedEffect
+                selected = null // Ownership transfers below
+                val (avgColor, bmp) = result
+                val frameCallback = latestOnCanvasFrameExtracted
+                latestOnCanvasColorExtracted?.invoke(avgColor)
+                if (frameCallback != null) {
+                    // Do NOT recycle bmp — Compose holds and draws it via asImageBitmap()
+                    frameCallback.invoke(avgColor, bmp.asImageBitmap())
+                } else {
+                    bmp.recycle()
+                }
+            } catch (ce: CancellationException) {
+                selected?.second?.recycle()
+                throw ce
+            } catch (e: Exception) {
+                selected?.second?.recycle()
+                android.util.Log.e("CanvasArtworkPlayer", "Failed to extract canvas color", e)
             }
         }
     }

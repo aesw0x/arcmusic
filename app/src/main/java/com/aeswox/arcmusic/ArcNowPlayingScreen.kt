@@ -546,6 +546,18 @@ fun ArcNowPlayingScreen(
     val canvasUrl by viewModel.canvasUrl.collectAsState()
     val canvasEnabled by viewModel.canvasEnabled.collectAsState()
 
+    var canvasBackdropBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    var canvasColorTrackId by remember { mutableStateOf<String?>(null) }
+    val currentTrackId by rememberUpdatedState(songToPlay?.id)
+    val currentCanvasUrl by rememberUpdatedState(canvasUrl)
+
+    LaunchedEffect(songToPlay?.id, canvasEnabled, canvasUrl) {
+        if (!canvasEnabled || canvasUrl == null || canvasColorTrackId != songToPlay?.id) {
+            canvasBackdropBitmap = null
+            canvasColorTrackId = null
+        }
+    }
+
     // Trigger canvas fetch whenever the playing track changes
     LaunchedEffect(songToPlay?.id) {
         val track = songToPlay ?: return@LaunchedEffect
@@ -664,7 +676,7 @@ fun ArcNowPlayingScreen(
                                     )
                                 }.getOrNull() ?: return@launch
                                 withContext(Dispatchers.Main) {
-                                    if (activeImageUrl == expectedUrl) {
+                                    if (activeImageUrl == expectedUrl && canvasColorTrackId != currentTrackId) {
                                         if (avgColor.luminance() > 0.65f) {
                                             isWhiteArtwork = true
                                             targetAccentColor = Color(0xFF666666)
@@ -679,7 +691,22 @@ fun ArcNowPlayingScreen(
                     }
                 )
 
-            
+            // Crossfade blurred backdrop to the active Canvas frame once extracted
+            val showCanvasBackdrop = canvasEnabled && canvasUrl != null && canvasBackdropBitmap != null
+            val canvasBackdropAlpha by animateFloatAsState(
+                targetValue = if (showCanvasBackdrop) 1f else 0f,
+                animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
+                label = "canvasBackdropAlpha"
+            )
+            val currentCanvasBackdrop = canvasBackdropBitmap
+            if (currentCanvasBackdrop != null && canvasBackdropAlpha > 0.001f) {
+                androidx.compose.foundation.Image(
+                    bitmap = currentCanvasBackdrop,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().alpha(canvasBackdropAlpha).blur(80.dp)
+                )
+            }
 
             // Dark scrim over the blurred background to darken it
             Box(
@@ -771,17 +798,23 @@ fun ArcNowPlayingScreen(
                 val activeCanvasUrl = canvasUrl
                 val canvasCacheFactory by viewModel.canvasCacheManager.cacheDataSourceFactoryFlow.collectAsStateWithLifecycle()
                 if (canvasEnabled && activeCanvasUrl != null && canvasCacheFactory != null) {
+                    val expectedTrackId = songToPlay?.id
+                    val expectedCanvasUrl = activeCanvasUrl
                     com.aeswox.arcmusic.ui.components.CanvasArtworkPlayer(
                         url = activeCanvasUrl,
                         isPlaying = isPlaying && isNowPlayingActive && !isAmbientLyrics,
                         cacheDataSourceFactory = canvasCacheFactory,
-                        onCanvasColorExtracted = { canvasColor ->
-                            if (canvasColor.luminance() > 0.65f) {
-                                isWhiteArtwork = true
-                                targetAccentColor = Color(0xFF666666)
-                            } else {
-                                isWhiteArtwork = false
-                                targetAccentColor = canvasColor
+                        onCanvasFrameExtracted = { canvasColor, frameBitmap ->
+                            if (currentTrackId == expectedTrackId && currentCanvasUrl == expectedCanvasUrl) {
+                                canvasBackdropBitmap = frameBitmap
+                                canvasColorTrackId = expectedTrackId
+                                if (canvasColor.luminance() > 0.65f) {
+                                    isWhiteArtwork = true
+                                    targetAccentColor = Color(0xFF666666)
+                                } else {
+                                    isWhiteArtwork = false
+                                    targetAccentColor = canvasColor
+                                }
                             }
                         },
                         modifier = Modifier
