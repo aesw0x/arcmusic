@@ -158,9 +158,48 @@ public final class FfmpegLibrary {
     }
   }
 
+  public static long createDolbyProbe(String mimeType) {
+    if (!isAvailable()) {
+      return 0L;
+    }
+    @Nullable String codecName = getCodecName(mimeType);
+    if (codecName == null || !("eac3".equals(codecName) || "ac3".equals(codecName))) {
+      return 0L;
+    }
+    return ffmpegProbeCreate(codecName);
+  }
+
+  public static void flushDolbyProbe(long handle) {
+    if (handle != 0L && isAvailable()) {
+      ffmpegProbeFlush(handle);
+    }
+  }
+
+  public static void feedDolbyProbePacket(long handle, java.nio.ByteBuffer directBuffer, int size) {
+    if (handle != 0L && directBuffer != null && size > 0 && isAvailable()) {
+      ffmpegProbeFeedPacket(handle, directBuffer, size);
+    }
+  }
+
+  public static float[] finishAndReleaseDolbyProbe(long handle) {
+    if (handle == 0L || !isAvailable()) {
+      return new float[] {0f, 0f, 0f};
+    }
+    return ffmpegProbeFinishAndRelease(handle);
+  }
+
   private static native String ffmpegGetVersion();
 
   private static native int ffmpegGetInputBufferPaddingSize();
 
   private static native boolean ffmpegHasDecoder(String codecName);
+
+  private static native long ffmpegProbeCreate(String codecName);
+
+  private static native void ffmpegProbeFlush(long handle);
+
+  private static native void ffmpegProbeFeedPacket(
+      long handle, java.nio.ByteBuffer directBuffer, int size);
+
+  private static native float[] ffmpegProbeFinishAndRelease(long handle);
 }

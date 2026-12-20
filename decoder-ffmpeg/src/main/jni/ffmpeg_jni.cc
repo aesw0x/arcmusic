@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <android/log.h>
+#include <atomic>
 #include <jni.h>
 #include <math.h>
 #include <stdlib.h>
@@ -67,55 +68,138 @@ static const AVSampleFormat OUTPUT_FORMAT_PCM_16BIT = AV_SAMPLE_FMT_S16;
 // Output format corresponding to AudioFormat.ENCODING_PCM_FLOAT.
 static const AVSampleFormat OUTPUT_FORMAT_PCM_FLOAT = AV_SAMPLE_FMT_FLT;
 
-// Soft makeup gain for FFmpeg-decoded Dolby (AC-3 / E-AC-3 / JOC) tracks.
-// FFmpeg skips Atmos object gain/dialnorm lift, leaving stereo downmixes quieter.
-// Linear +4.5 dB gain below 0.85, C1-continuous tanh soft-knee limiting up to 0.99.
-static const float DOLBY_MAKEUP_GAIN = 1.68f;
-static const float DOLBY_LIMITER_KNEE = 0.85f;
-static const float DOLBY_LIMITER_CEILING = 0.99f;
-static const float DOLBY_LIMITER_HEADROOM =
-    DOLBY_LIMITER_CEILING - DOLBY_LIMITER_KNEE;
+// Per-track constant gain (ReplayGain / Sound Check style) strictly for
+// FFmpeg-decoded Dolby (AC-3 / E-AC-3 / JOC) tracks. Each song gets ONE
+// constant gain measured across 8 probe windows (preserving 100% of internal
+// dynamics with zero pumping), plus a transparent C1-continuous brickwall
+// safety net strictly above 0.94 for rare un-sampled transient peaks.
+// When the FFmpeg toggle is OFF, FfmpegAudioRenderer is disabled and this code
+// is never executed so original files play untouched via the platform decoder.
+static constexpr float DEFAULT_DOLBY_STATIC_GAIN = 1.90f;  // +5.6 dB fallback
+static constexpr float MIN_DOLBY_STATIC_GAIN = 1.0f;       // 0.0 dB
+static constexpr float MAX_DOLBY_STATIC_GAIN = 3.16f;      // +10.0 dB
+static constexpr float DOLBY_BRICKWALL_KNEE = 0.94f;
+static constexpr float DOLBY_BRICKWALL_CEILING = 0.99f;
+static constexpr float DOLBY_BRICKWALL_HEADROOM =
+    DOLBY_BRICKWALL_CEILING - DOLBY_BRICKWALL_KNEE;
+static constexpr float DOLBY_PROBE_NOISE_GATE_RMS = 0.005f;
+
+struct DecoderOpaqueState {
+  SwrContext *swrContext = nullptr;
+  std::atomic<float> targetDolbyGain{DEFAULT_DOLBY_STATIC_GAIN};
+  float appliedDolbyGain = DEFAULT_DOLBY_STATIC_GAIN;
+  bool gainInitialized = false;
+};
+
+struct DolbyProbeContext {
+  AVCodecContext *codecCtx = nullptr;
+  SwrContext *swrCtx = nullptr;
+  double sumWindowRmsSq = 0.0;
+  int activeWindows = 0;
+  float maxPeak = 0.0f;
+  int channelCount = 0;
+};
 
 static inline bool isDolbyCodec(AVCodecID codecId) {
   return codecId == AV_CODEC_ID_EAC3 || codecId == AV_CODEC_ID_AC3;
 }
 
-static inline float applyDolbySoftMakeupGain(float sample) {
-  const float x = sample * DOLBY_MAKEUP_GAIN;
+static inline float clampDolbyGain(float gain) {
+  if (!isfinite(gain)) return DEFAULT_DOLBY_STATIC_GAIN;
+  if (gain < MIN_DOLBY_STATIC_GAIN) return MIN_DOLBY_STATIC_GAIN;
+  if (gain > MAX_DOLBY_STATIC_GAIN) return MAX_DOLBY_STATIC_GAIN;
+  return gain;
+}
+
+static inline float softBrickwallSample(float x) {
+  if (!isfinite(x)) return 0.0f;
   const float absX = fabsf(x);
-  if (absX <= DOLBY_LIMITER_KNEE) {
+  if (absX <= DOLBY_BRICKWALL_KNEE) {
     return x;
   }
-  const float excess = absX - DOLBY_LIMITER_KNEE;
+  const float excess = absX - DOLBY_BRICKWALL_KNEE;
   const float limited =
-      DOLBY_LIMITER_KNEE +
-      DOLBY_LIMITER_HEADROOM * tanhf(excess / DOLBY_LIMITER_HEADROOM);
+      DOLBY_BRICKWALL_KNEE +
+      DOLBY_BRICKWALL_HEADROOM *
+          tanhf(excess / DOLBY_BRICKWALL_HEADROOM);
   return x < 0.0f ? -limited : limited;
 }
 
-static void applyDolbyMakeupGainBuffer(uint8_t *buffer, int sampleCount,
-                                       int channelCount,
-                                       AVSampleFormat format) {
-  const int totalSamples = sampleCount * channelCount;
-  if (totalSamples <= 0) {
+static void applyConstantDolbyGain(uint8_t *buffer, int sampleCount,
+                                   int channelCount, AVSampleFormat format,
+                                   DecoderOpaqueState &state) {
+  if (sampleCount <= 0 || channelCount <= 0) return;
+  if (format != OUTPUT_FORMAT_PCM_FLOAT && format != OUTPUT_FORMAT_PCM_16BIT) {
     return;
   }
+
+  const float target =
+      clampDolbyGain(state.targetDolbyGain.load(std::memory_order_relaxed));
+  if (!state.gainInitialized) {
+    state.appliedDolbyGain = target;
+    state.gainInitialized = true;
+  }
+
+  const float startGain = state.appliedDolbyGain;
+  const bool needsRamp = fabsf(target - startGain) >= 1e-4f;
+
+  if (!needsRamp) {
+    const int totalSamples = sampleCount * channelCount;
+    if (format == OUTPUT_FORMAT_PCM_FLOAT) {
+      float *samples = reinterpret_cast<float *>(buffer);
+      for (int i = 0; i < totalSamples; ++i) {
+        samples[i] = softBrickwallSample(samples[i] * target);
+      }
+    } else {
+      int16_t *samples = reinterpret_cast<int16_t *>(buffer);
+      for (int i = 0; i < totalSamples; ++i) {
+        const float normalized = static_cast<float>(samples[i]) / 32768.0f;
+        const float limited = softBrickwallSample(normalized * target);
+        long rounded = lroundf(limited * 32767.0f);
+        if (rounded > 32767L) rounded = 32767L;
+        if (rounded < -32768L) rounded = -32768L;
+        samples[i] = static_cast<int16_t>(rounded);
+      }
+    }
+    state.appliedDolbyGain = target;
+    return;
+  }
+
+  // Smooth one-time transition ramp when async track analysis finishes just after play.
   if (format == OUTPUT_FORMAT_PCM_FLOAT) {
     float *samples = reinterpret_cast<float *>(buffer);
-    for (int i = 0; i < totalSamples; ++i) {
-      samples[i] = applyDolbySoftMakeupGain(samples[i]);
+    for (int f = 0; f < sampleCount; ++f) {
+      const float t =
+          (sampleCount > 1)
+              ? (static_cast<float>(f + 1) / static_cast<float>(sampleCount))
+              : 1.0f;
+      const float g = startGain + (target - startGain) * t;
+      const int base = f * channelCount;
+      for (int c = 0; c < channelCount; ++c) {
+        samples[base + c] = softBrickwallSample(samples[base + c] * g);
+      }
     }
-  } else if (format == OUTPUT_FORMAT_PCM_16BIT) {
+  } else {
     int16_t *samples = reinterpret_cast<int16_t *>(buffer);
-    for (int i = 0; i < totalSamples; ++i) {
-      const float normalized = static_cast<float>(samples[i]) / 32768.0f;
-      const float boosted = applyDolbySoftMakeupGain(normalized);
-      long rounded = lroundf(boosted * 32767.0f);
-      if (rounded > 32767L) rounded = 32767L;
-      if (rounded < -32768L) rounded = -32768L;
-      samples[i] = static_cast<int16_t>(rounded);
+    for (int f = 0; f < sampleCount; ++f) {
+      const float t =
+          (sampleCount > 1)
+              ? (static_cast<float>(f + 1) / static_cast<float>(sampleCount))
+              : 1.0f;
+      const float g = startGain + (target - startGain) * t;
+      const int base = f * channelCount;
+      for (int c = 0; c < channelCount; ++c) {
+        const float normalized =
+            static_cast<float>(samples[base + c]) / 32768.0f;
+        const float limited = softBrickwallSample(normalized * g);
+        long rounded = lroundf(limited * 32767.0f);
+        if (rounded > 32767L) rounded = 32767L;
+        if (rounded < -32768L) rounded = -32768L;
+        samples[base + c] = static_cast<int16_t>(rounded);
+      }
     }
   }
+  state.appliedDolbyGain = target;
 }
 
 static const int AUDIO_DECODER_ERROR_INVALID_DATA = -1;
@@ -202,6 +286,162 @@ LIBRARY_FUNC(jint, ffmpegGetInputBufferPaddingSize) {
 
 LIBRARY_FUNC(jboolean, ffmpegHasDecoder, jstring codecName) {
   return getCodecByName(env, codecName) != NULL;
+}
+
+LIBRARY_FUNC(jlong, ffmpegProbeCreate, jstring codecName) {
+  const AVCodec *codec = getCodecByName(env, codecName);
+  if (!codec) {
+    return 0L;
+  }
+  AVCodecContext *codecCtx = avcodec_alloc_context3(codec);
+  if (!codecCtx) {
+    return 0L;
+  }
+  codecCtx->request_sample_fmt = OUTPUT_FORMAT_PCM_FLOAT;
+  if (isDolbyCodec(codecCtx->codec_id) && codecCtx->priv_data) {
+    av_opt_set_double(codecCtx->priv_data, "drc_scale", 0.0, 0);
+  }
+  codecCtx->err_recognition = AV_EF_IGNORE_ERR;
+  if (avcodec_open2(codecCtx, codec, NULL) < 0) {
+    avcodec_free_context(&codecCtx);
+    return 0L;
+  }
+  DolbyProbeContext *probe = new DolbyProbeContext();
+  probe->codecCtx = codecCtx;
+  return (jlong)probe;
+}
+
+LIBRARY_FUNC(void, ffmpegProbeFlush, jlong jProbe) {
+  DolbyProbeContext *probe = (DolbyProbeContext *)jProbe;
+  if (!probe || !probe->codecCtx) return;
+  avcodec_flush_buffers(probe->codecCtx);
+}
+
+LIBRARY_FUNC(void, ffmpegProbeFeedPacket, jlong jProbe, jobject inputData,
+             jint inputSize) {
+  DolbyProbeContext *probe = (DolbyProbeContext *)jProbe;
+  if (!probe || !probe->codecCtx || !inputData || inputSize <= 0) return;
+
+  uint8_t *inputBuffer = (uint8_t *)env->GetDirectBufferAddress(inputData);
+  if (!inputBuffer) return;
+
+  AVPacket *packet = av_packet_alloc();
+  if (!packet) return;
+  packet->data = inputBuffer;
+  packet->size = inputSize;
+
+  int ret = avcodec_send_packet(probe->codecCtx, packet);
+  av_packet_free(&packet);
+  if (ret < 0) return;
+
+  while (true) {
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) break;
+    ret = avcodec_receive_frame(probe->codecCtx, frame);
+    if (ret != 0) {
+      av_frame_free(&frame);
+      break;
+    }
+
+    const int channels = probe->codecCtx->ch_layout.nb_channels;
+    const int sampleRate = probe->codecCtx->sample_rate;
+    const int samples = frame->nb_samples;
+    if (channels <= 0 || samples <= 0) {
+      av_frame_free(&frame);
+      continue;
+    }
+
+    if (!probe->swrCtx) {
+      ret = swr_alloc_set_opts2(&probe->swrCtx, &probe->codecCtx->ch_layout,
+                                OUTPUT_FORMAT_PCM_FLOAT, sampleRate,
+                                &probe->codecCtx->ch_layout,
+                                probe->codecCtx->sample_fmt, sampleRate, 0,
+                                NULL);
+      if (ret < 0 || swr_init(probe->swrCtx) < 0) {
+        if (probe->swrCtx) swr_free(&probe->swrCtx);
+        av_frame_free(&frame);
+        break;
+      }
+    }
+
+    const int outSamplesCap = swr_get_out_samples(probe->swrCtx, samples);
+    const int totalCap = outSamplesCap * channels;
+    if (totalCap <= 0) {
+      av_frame_free(&frame);
+      continue;
+    }
+
+    float *floatBuf = (float *)av_malloc(sizeof(float) * totalCap);
+    if (!floatBuf) {
+      av_frame_free(&frame);
+      break;
+    }
+
+    uint8_t *outPtr = reinterpret_cast<uint8_t *>(floatBuf);
+    const int converted =
+        swr_convert(probe->swrCtx, &outPtr, outSamplesCap,
+                    (const uint8_t **)frame->data, samples);
+    av_frame_free(&frame);
+
+    if (converted > 0) {
+      const int total = converted * channels;
+      double sumSq = 0.0;
+      float framePeak = 0.0f;
+      for (int i = 0; i < total; ++i) {
+        float s = floatBuf[i];
+        if (!isfinite(s)) continue;
+        const float absS = fabsf(s);
+        if (absS > framePeak) framePeak = absS;
+        sumSq += static_cast<double>(s) * static_cast<double>(s);
+      }
+      if (framePeak > probe->maxPeak) {
+        probe->maxPeak = framePeak;
+      }
+      const float frameRms =
+          sqrtf(static_cast<float>(sumSq / static_cast<double>(total)));
+      if (isfinite(frameRms) && frameRms >= DOLBY_PROBE_NOISE_GATE_RMS) {
+        probe->sumWindowRmsSq +=
+            static_cast<double>(frameRms) * static_cast<double>(frameRms);
+        probe->activeWindows++;
+        probe->channelCount = channels;
+      }
+    }
+    av_free(floatBuf);
+  }
+}
+
+LIBRARY_FUNC(jfloatArray, ffmpegProbeFinishAndRelease, jlong jProbe) {
+  jfloat results[3] = {0.0f, 0.0f, 0.0f};
+  DolbyProbeContext *probe = (DolbyProbeContext *)jProbe;
+  if (probe) {
+    if (probe->activeWindows > 0) {
+      results[0] = sqrtf(static_cast<float>(
+          probe->sumWindowRmsSq / static_cast<double>(probe->activeWindows)));
+    }
+    results[1] = probe->maxPeak;
+    results[2] = static_cast<float>(probe->channelCount);
+    if (probe->swrCtx) {
+      swr_free(&probe->swrCtx);
+    }
+    if (probe->codecCtx) {
+      avcodec_free_context(&probe->codecCtx);
+    }
+    delete probe;
+  }
+  jfloatArray out = env->NewFloatArray(3);
+  if (out) {
+    env->SetFloatArrayRegion(out, 0, 3, results);
+  }
+  return out;
+}
+
+AUDIO_DECODER_FUNC(void, ffmpegSetDolbyGain, jlong jContext, jfloat gain) {
+  AVCodecContext *context = (AVCodecContext *)jContext;
+  if (!context || !context->opaque) return;
+  DecoderOpaqueState *opaqueState =
+      static_cast<DecoderOpaqueState *>(context->opaque);
+  opaqueState->targetDolbyGain.store(clampDolbyGain(gain),
+                                     std::memory_order_relaxed);
 }
 
 AUDIO_DECODER_FUNC(jlong, ffmpegInitialize, jstring codecName,
@@ -360,6 +600,7 @@ AVCodecContext *createContext(JNIEnv *env, const AVCodec *codec,
     releaseContext(context);
     return NULL;
   }
+  context->opaque = new DecoderOpaqueState();
   return context;
 }
 
@@ -399,7 +640,13 @@ int decodePacket(AVCodecContext *context, AVPacket *packet,
     int sampleCount = frame->nb_samples;
     int dataSize = av_samples_get_buffer_size(NULL, channelCount, sampleCount,
                                               sampleFormat, 1);
-    SwrContext *resampleContext = static_cast<SwrContext *>(context->opaque);
+    DecoderOpaqueState *opaqueState =
+        static_cast<DecoderOpaqueState *>(context->opaque);
+    if (!opaqueState) {
+      opaqueState = new DecoderOpaqueState();
+      context->opaque = opaqueState;
+    }
+    SwrContext *resampleContext = opaqueState->swrContext;
     if (!resampleContext) {
       result =
           swr_alloc_set_opts2(&resampleContext,             // ps
@@ -423,7 +670,7 @@ int decodePacket(AVCodecContext *context, AVPacket *packet,
         av_frame_free(&frame);
         return transformError(result);
       }
-      context->opaque = resampleContext;
+      opaqueState->swrContext = resampleContext;
     }
 
     int outSampleSize = av_get_bytes_per_sample(context->request_sample_fmt);
@@ -456,8 +703,8 @@ int decodePacket(AVCodecContext *context, AVPacket *packet,
       return AUDIO_DECODER_ERROR_INVALID_DATA;
     }
     if (isDolbyCodec(context->codec_id) && result > 0) {
-      applyDolbyMakeupGainBuffer(outputBuffer, result, channelCount,
-                                 context->request_sample_fmt);
+      applyConstantDolbyGain(outputBuffer, result, channelCount,
+                             context->request_sample_fmt, *opaqueState);
     }
     outputBuffer += bufferOutSize;
     outSize += bufferOutSize;
@@ -481,9 +728,13 @@ void releaseContext(AVCodecContext *context) {
   if (!context) {
     return;
   }
-  SwrContext *swrContext;
-  if ((swrContext = (SwrContext *)context->opaque)) {
-    swr_free(&swrContext);
+  if (context->opaque) {
+    DecoderOpaqueState *opaqueState =
+        static_cast<DecoderOpaqueState *>(context->opaque);
+    if (opaqueState->swrContext) {
+      swr_free(&opaqueState->swrContext);
+    }
+    delete opaqueState;
     context->opaque = NULL;
   }
   avcodec_free_context(&context);

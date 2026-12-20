@@ -49,6 +49,8 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
   private static final int DEFAULT_INPUT_BUFFER_SIZE = 960 * 6;
 
   private volatile boolean formatSupportEnabled = false;
+  private volatile float dolbyTrackGain = 1.90f;
+  @Nullable private volatile FfmpegAudioDecoder activeDecoder;
 
   public FfmpegAudioRenderer() {
     this(/* eventHandler= */ null, /* eventListener= */ null);
@@ -100,6 +102,14 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
     return formatSupportEnabled;
   }
 
+  public void setDolbyTrackGain(float gain) {
+    this.dolbyTrackGain = gain;
+    FfmpegAudioDecoder decoder = this.activeDecoder;
+    if (decoder != null) {
+      decoder.setDolbyTrackGain(gain);
+    }
+  }
+
   @Override
   protected @C.FormatSupport int supportsFormatInternal(Format format) {
     if (!formatSupportEnabled) {
@@ -137,9 +147,21 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
         format.maxInputSize != Format.NO_VALUE ? format.maxInputSize : DEFAULT_INPUT_BUFFER_SIZE;
     FfmpegAudioDecoder decoder =
         new FfmpegAudioDecoder(
-            format, NUM_BUFFERS, NUM_BUFFERS, initialInputBufferSize, shouldOutputFloat(format));
+            format,
+            NUM_BUFFERS,
+            NUM_BUFFERS,
+            initialInputBufferSize,
+            shouldOutputFloat(format),
+            dolbyTrackGain);
+    activeDecoder = decoder;
     TraceUtil.endSection();
     return decoder;
+  }
+
+  @Override
+  protected void onDisabled() {
+    activeDecoder = null;
+    super.onDisabled();
   }
 
   /**

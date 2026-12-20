@@ -67,6 +67,10 @@ class PlaybackService : MediaLibraryService() {
 
     private var mediaSession: MediaLibrarySession? = null
     private lateinit var player: ExoPlayer
+    private var ffmpegAudioRendererRef: FfmpegAudioRenderer? = null
+    private var ffmpegEac3Enabled: Boolean = false
+    private val dolbyTrackGainAnalyzer = DolbyTrackGainAnalyzer()
+    private var dolbyGainJob: kotlinx.coroutines.Job? = null
     private var audioManager: AudioManager? = null
     private var audioDuckingEnabled: Boolean = true
     private var hasAudioFocus: Boolean = false
@@ -231,6 +235,7 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 refreshAutoCustomLayout()
+                syncDolbyTrackGainForCurrentItem()
             }
 
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -281,6 +286,7 @@ class PlaybackService : MediaLibraryService() {
         val ffmpegAudioRenderer = ffmpegAudioRendererIndex?.let { index ->
             player.getRenderer(index) as? FfmpegAudioRenderer
         }
+        ffmpegAudioRendererRef = ffmpegAudioRenderer
         // Keep the software path inert until the user explicitly enables it.
         // DefaultRenderersFactory(PREFER) places FfmpegAudioRenderer ahead of MediaCodecAudioRenderer,
         // so disabling it only via TrackSelector leaves MappingTrackSelector assigning Dolby tracks to
@@ -479,11 +485,18 @@ class PlaybackService : MediaLibraryService() {
 
         serviceScope.launch {
             settingsRepository.ffmpegEac3Enabled.collectLatest { enabled ->
+                ffmpegEac3Enabled = enabled
                 if (ffmpegAudioRendererIndex != null && ffmpegAudioRenderer != null) {
                     ffmpegAudioRenderer.setFormatSupportEnabled(enabled)
                     trackSelector.parameters = trackSelector.buildUponParameters()
                         .setRendererDisabled(ffmpegAudioRendererIndex, !enabled)
                         .build()
+                    if (enabled) {
+                        syncDolbyTrackGainForCurrentItem()
+                    } else {
+                        dolbyGainJob?.cancel()
+                        dolbyGainJob = null
+                    }
                     if (com.aeswox.arcmusic.BuildConfig.DEBUG) {
                         Log.i(
                             DOLBY_DIAG_TAG,
@@ -493,6 +506,46 @@ class PlaybackService : MediaLibraryService() {
                 } else if (com.aeswox.arcmusic.BuildConfig.DEBUG) {
                     Log.e(DOLBY_DIAG_TAG, "ffmpegEac3FallbackUnavailable enabled=$enabled")
                 }
+            }
+        }
+    }
+
+    private fun syncDolbyTrackGainForCurrentItem() {
+        if (!ffmpegEac3Enabled) {
+            dolbyGainJob?.cancel()
+            dolbyGainJob = null
+            return
+        }
+        val renderer = ffmpegAudioRendererRef ?: return
+        val currentPath = player.currentMediaItem?.localConfiguration?.uri?.path
+        val nextIndex = player.nextMediaItemIndex
+        val nextPath = if (nextIndex != C.INDEX_UNSET && nextIndex in 0 until player.mediaItemCount) {
+            player.getMediaItemAt(nextIndex).localConfiguration?.uri?.path
+        } else {
+            null
+        }
+
+        dolbyGainJob?.cancel()
+        val cached = dolbyTrackGainAnalyzer.getCachedGain(currentPath)
+        if (cached != null) {
+            renderer.setDolbyTrackGain(cached)
+        } else {
+            renderer.setDolbyTrackGain(DEFAULT_DOLBY_TRACK_GAIN)
+        }
+
+        dolbyGainJob = serviceScope.launch(Dispatchers.IO) {
+            if (!currentPath.isNullOrBlank() && cached == null) {
+                val gain = dolbyTrackGainAnalyzer.analyzeTrackGain(currentPath)
+                withContext(Dispatchers.Main) {
+                    if (ffmpegEac3Enabled &&
+                        player.currentMediaItem?.localConfiguration?.uri?.path == currentPath
+                    ) {
+                        renderer.setDolbyTrackGain(gain)
+                    }
+                }
+            }
+            if (!nextPath.isNullOrBlank() && dolbyTrackGainAnalyzer.getCachedGain(nextPath) == null) {
+                dolbyTrackGainAnalyzer.analyzeTrackGain(nextPath)
             }
         }
     }
@@ -529,6 +582,8 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         isCurrentlyPlaying = false
+        dolbyGainJob?.cancel()
+        dolbyGainJob = null
         usbDacOutputManager.detachPlayer()
         btDeviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
         btDeviceCallback = null

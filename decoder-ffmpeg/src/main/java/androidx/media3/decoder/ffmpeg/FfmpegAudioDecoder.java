@@ -56,6 +56,17 @@ import java.util.List;
       int initialInputBufferSize,
       boolean outputFloat)
       throws FfmpegDecoderException {
+    this(format, numInputBuffers, numOutputBuffers, initialInputBufferSize, outputFloat, 1.90f);
+  }
+
+  public FfmpegAudioDecoder(
+      Format format,
+      int numInputBuffers,
+      int numOutputBuffers,
+      int initialInputBufferSize,
+      boolean outputFloat,
+      float initialDolbyGain)
+      throws FfmpegDecoderException {
     super(new DecoderInputBuffer[numInputBuffers], new SimpleDecoderOutputBuffer[numOutputBuffers]);
     if (!FfmpegLibrary.isAvailable()) {
       throw new FfmpegDecoderException("Failed to load decoder native libraries.");
@@ -71,7 +82,14 @@ import java.util.List;
     if (nativeContext == 0) {
       throw new FfmpegDecoderException("Initialization failed.");
     }
+    ffmpegSetDolbyGain(nativeContext, initialDolbyGain);
     setInitialInputBufferSize(initialInputBufferSize);
+  }
+
+  public synchronized void setDolbyTrackGain(float gain) {
+    if (nativeContext != 0) {
+      ffmpegSetDolbyGain(nativeContext, gain);
+    }
   }
 
   @Override
@@ -155,7 +173,7 @@ import java.util.List;
   }
 
   @Override
-  public void release() {
+  public synchronized void release() {
     super.release();
     ffmpegRelease(nativeContext);
     nativeContext = 0;
@@ -247,6 +265,8 @@ import java.util.List;
   private native int ffmpegGetSampleRate(long context);
 
   private native long ffmpegReset(long context, @Nullable byte[] extraData);
+
+  private native void ffmpegSetDolbyGain(long context, float gain);
 
   private native void ffmpegRelease(long context);
 }
