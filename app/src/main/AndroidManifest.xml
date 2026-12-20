@@ -48,12 +48,21 @@
         android:theme="@style/Theme.ArcMusic"
         tools:targetApi="31">
 
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="com.google.android.gms.car.application.theme"
+            android:resource="@style/Theme.ArcMusic.Auto" />
+
         <service
             android:name=".playback.PlaybackService"
             android:foregroundServiceType="mediaPlayback"
             android:exported="true">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
 
@@ -128,6 +137,12 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <provider
+            android:name=".playback.AutoArtworkProvider"
+            android:authorities="${applicationId}.auto.artwork"
+            android:exported="true"
+            android:grantUriPermissions="true" />
         <service
             android:name=".service.CanvasFetchService"
             android:exported="false"

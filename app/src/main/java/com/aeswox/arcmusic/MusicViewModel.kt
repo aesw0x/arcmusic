@@ -867,9 +867,22 @@ class MusicViewModel @Inject constructor(
                             androidx.media3.common.MediaMetadata.Builder()
                                 .setTitle(track.title)
                                 .setArtist(track.artist)
+                                .setAlbumTitle(track.album)
+                                .apply {
+                                    if ((track.trackNumber ?: 0) > 0) setTrackNumber(track.trackNumber)
+                                    if ((track.year ?: 0) > 0) setReleaseYear(track.year)
+                                }
                                 .setArtworkUri(track.artworkUri?.let { android.net.Uri.parse(it) })
+                                .setIsBrowsable(false)
+                                .setIsPlayable(true)
                                 .setExtras(android.os.Bundle().apply {
                                     putLong("durationMs", track.durationMs)
+                                    if (track.isExplicit == true) {
+                                        putLong(
+                                            com.aeswox.arcmusic.playback.AutoMediaCatalog.EXTRAS_KEY_IS_EXPLICIT,
+                                            com.aeswox.arcmusic.playback.AutoMediaCatalog.EXTRAS_VALUE_ATTRIBUTE_PRESENT
+                                        )
+                                    }
                                 })
                                 .build()
                         )
@@ -910,9 +923,22 @@ class MusicViewModel @Inject constructor(
                         androidx.media3.common.MediaMetadata.Builder()
                             .setTitle(track.title)
                             .setArtist(track.artist)
+                            .setAlbumTitle(track.album)
+                            .apply {
+                                if ((track.trackNumber ?: 0) > 0) setTrackNumber(track.trackNumber)
+                                if ((track.year ?: 0) > 0) setReleaseYear(track.year)
+                            }
                             .setArtworkUri(track.artworkUri?.let { android.net.Uri.parse(it) })
+                            .setIsBrowsable(false)
+                            .setIsPlayable(true)
                             .setExtras(android.os.Bundle().apply {
                                 putLong("durationMs", track.durationMs)
+                                if (track.isExplicit == true) {
+                                    putLong(
+                                        com.aeswox.arcmusic.playback.AutoMediaCatalog.EXTRAS_KEY_IS_EXPLICIT,
+                                        com.aeswox.arcmusic.playback.AutoMediaCatalog.EXTRAS_VALUE_ATTRIBUTE_PRESENT
+                                    )
+                                }
                             })
                             .build()
                     )
@@ -925,6 +951,13 @@ class MusicViewModel @Inject constructor(
                 musicPlayerConnection.playQueue(queue, 0)
             }
         }
+    }
+
+    fun playShuffled(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val shuffled = tracks.shuffled()
+        musicPlayerConnection.setShuffleModeEnabled(false)
+        setCurrentlyPlaying(shuffled.first(), shuffled)
     }
     
     fun togglePlayPause() {
@@ -1083,9 +1116,22 @@ class MusicViewModel @Inject constructor(
                         androidx.media3.common.MediaMetadata.Builder()
                             .setTitle(candidate.title)
                             .setArtist(candidate.artist)
+                            .setAlbumTitle(candidate.album)
+                            .apply {
+                                if ((candidate.trackNumber ?: 0) > 0) setTrackNumber(candidate.trackNumber)
+                                if ((candidate.year ?: 0) > 0) setReleaseYear(candidate.year)
+                            }
                             .setArtworkUri(candidate.artworkUri?.let { android.net.Uri.parse(it) })
+                            .setIsBrowsable(false)
+                            .setIsPlayable(true)
                             .setExtras(android.os.Bundle().apply {
                                 putLong("durationMs", candidate.durationMs)
+                                if (candidate.isExplicit == true) {
+                                    putLong(
+                                        com.aeswox.arcmusic.playback.AutoMediaCatalog.EXTRAS_KEY_IS_EXPLICIT,
+                                        com.aeswox.arcmusic.playback.AutoMediaCatalog.EXTRAS_VALUE_ATTRIBUTE_PRESENT
+                                    )
+                                }
                             })
                             .build()
                     )

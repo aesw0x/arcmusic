@@ -476,7 +476,7 @@ fun ArtistHeroSection(
                             JellyButton(
                                 onClick = { 
                                     AppHaptics.click()
-                                    if (tracks.isNotEmpty()) viewModel.setCurrentlyPlaying(tracks.random(), tracks.shuffled()) 
+                                    if (tracks.isNotEmpty()) viewModel.playShuffled(tracks) 
                                 },
                                 modifier = Modifier.weight(1f).height(56.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = immersiveAccent, contentColor = Color.White),
@@ -641,7 +641,7 @@ fun ArtistHeroSection(
                     JellyButton(
                         onClick = { 
                             AppHaptics.click()
-                            if (tracks.isNotEmpty()) viewModel.setCurrentlyPlaying(tracks.random(), tracks.shuffled()) 
+                            if (tracks.isNotEmpty()) viewModel.playShuffled(tracks) 
                         },
                         modifier = Modifier.weight(1f).height(56.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.8f), contentColor = MaterialTheme.colorScheme.onSurface),

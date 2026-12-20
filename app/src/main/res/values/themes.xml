@@ -8,4 +8,10 @@
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_transparent</item>
         <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_background</item>
     </style>
+
+    <style name="Theme.ArcMusic.Auto" parent="android:Theme.DeviceDefault">
+        <item name="android:colorPrimary">#141414</item>
+        <item name="android:colorPrimaryDark">#000000</item>
+        <item name="android:colorAccent">#FFFFFF</item>
+    </style>
 </resources>

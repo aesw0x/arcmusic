@@ -384,6 +384,14 @@ class MusicPlayerConnection @Inject constructor(
         }
     }
 
+    fun setShuffleModeEnabled(enabled: Boolean) {
+        mediaController?.let {
+            if (it.shuffleModeEnabled != enabled) {
+                it.shuffleModeEnabled = enabled
+            }
+        }
+    }
+
     fun toggleRepeatMode() {
         mediaController?.let {
             it.repeatMode = when (it.repeatMode) {

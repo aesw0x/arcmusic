@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,7 +73,9 @@ fun PlaylistDetailsScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
 
     var showEditDialog by remember { mutableStateOf(false) }
+    var showAddSongsSheet by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+    val allLibraryTracks by viewModel.libraryTracks.collectAsState()
 
     val immersiveMode by viewModel.immersiveModeEnabled.collectAsState()
     val effectiveImmersiveMode = if (heroMorphScope != null) true else immersiveMode
@@ -152,6 +155,15 @@ fun PlaylistDetailsScreen(
                     onClick = {
                         viewModel.addSelectedItemsToQueue(listOf("playlist_${currentPlaylist.name}"), playNext = false)
                     }
+                )
+            )
+        }
+        if (currentPlaylist != null) {
+            list.add(
+                MorphingMenuItem(
+                    text = "Add songs",
+                    icon = Icons.Default.Add,
+                    onClick = { showAddSongsSheet = true }
                 )
             )
         }
@@ -277,8 +289,7 @@ fun PlaylistDetailsScreen(
                                 JellyButton(
                                     onClick = {
                                         AppHaptics.click()
-                                        val shuffled = tracks.shuffled()
-                                        viewModel.setCurrentlyPlaying(shuffled.firstOrNull(), shuffled)
+                                        viewModel.playShuffled(tracks)
                                     },
                                     modifier = Modifier.weight(1f).height(56.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = immersiveAccent, contentColor = Color.White),
@@ -311,8 +322,7 @@ fun PlaylistDetailsScreen(
                         },
                         onShuffle = { 
                             AppHaptics.click()
-                            val shuffled = tracks.shuffled()
-                            viewModel.setCurrentlyPlaying(shuffled.firstOrNull(), shuffled) 
+                            viewModel.playShuffled(tracks) 
                         }
                     )
                 }
@@ -426,6 +436,270 @@ fun PlaylistDetailsScreen(
                 }
             }
         )
+    }
+
+    ArcModalBottomSheet(
+        currentSheet = if (showAddSongsSheet && playlist != null) playlist else null,
+        onDismissRequest = { showAddSongsSheet = false }
+    ) { currentPlaylist ->
+        val existingIds = remember(tracks) { tracks.mapTo(HashSet(tracks.size)) { it.id } }
+        AddSongsToPlaylistSheetContent(
+            playlist = currentPlaylist,
+            allTracks = allLibraryTracks,
+            existingTrackIds = existingIds,
+            onDismiss = { showAddSongsSheet = false },
+            onAddTracks = { selectedIds ->
+                if (selectedIds.isNotEmpty()) {
+                    viewModel.addTracksToPlaylist(currentPlaylist.id, selectedIds)
+                    val label = if (selectedIds.size == 1) "1 song" else "${selectedIds.size} songs"
+                    android.widget.Toast.makeText(
+                        context,
+                        "Added $label",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+                showAddSongsSheet = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun AddSongsToPlaylistSheetContent(
+    playlist: Playlist,
+    allTracks: List<Track>,
+    existingTrackIds: Set<String>,
+    onDismiss: () -> Unit,
+    onAddTracks: (List<String>) -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    val selectedTrackIds = remember(playlist.id) { mutableStateListOf<String>() }
+
+    val availableTracks = remember(allTracks, existingTrackIds) {
+        allTracks.filter { it.id !in existingTrackIds }.sortedBy { it.title.lowercase() }
+    }
+    val filteredTracks = remember(availableTracks, searchQuery) {
+        if (searchQuery.isBlank()) availableTracks
+        else availableTracks.filter {
+            it.title.contains(searchQuery, ignoreCase = true) ||
+                it.artist.contains(searchQuery, ignoreCase = true) ||
+                it.album.contains(searchQuery, ignoreCase = true)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.85f)
+            .imePadding()
+    ) {
+        // Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Add Songs",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (selectedTrackIds.isNotEmpty()) {
+                    Text(
+                        text = "${selectedTrackIds.size} selected",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            JellyIconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Search Bar
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 4.dp),
+            placeholder = {
+                Text(
+                    "Search songs, artists, albums...",
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    HugeIcons.Search,
+                    contentDescription = "Search",
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                )
+            },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    JellyIconButton(onClick = { searchQuery = "" }) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Color.Transparent,
+                unfocusedBorderColor = Color.Transparent,
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+            ),
+            singleLine = true
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Tracks List
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (filteredTracks.isEmpty()) {
+                val emptyText = if (availableTracks.isEmpty()) {
+                    "All songs are already in this playlist"
+                } else {
+                    "No matching songs"
+                }
+                Text(
+                    text = emptyText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp)
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.physicsBounceOverscroll().fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 8.dp)
+                ) {
+                    items(filteredTracks, key = { it.id }) { track ->
+                        val isSelected = selectedTrackIds.contains(track.id)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                    else Color.Transparent
+                                )
+                                .jellyClick {
+                                    AppHaptics.tick()
+                                    if (isSelected) {
+                                        selectedTrackIds.remove(track.id)
+                                    } else {
+                                        selectedTrackIds.add(track.id)
+                                    }
+                                }
+                                .padding(horizontal = 24.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(end = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+                                    contentDescription = if (isSelected) "Selected" else "Not selected",
+                                    tint = if (isSelected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+
+                            val artworkModel = track.artworkUri
+                                ?: track.albumId?.let { "content://media/external/audio/albumart/$it" }
+                            AsyncImage(
+                                model = artworkModel,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentScale = ContentScale.Crop
+                            )
+
+                            Spacer(modifier = Modifier.width(14.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = track.title,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = track.artist,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom CTA
+        val count = selectedTrackIds.size
+        val buttonLabel = when {
+            count == 0 -> "Select songs"
+            count == 1 -> "Add 1 Song"
+            else -> "Add $count Songs"
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp)
+        ) {
+            JellyButton(
+                onClick = {
+                    AppHaptics.click()
+                    onAddTracks(selectedTrackIds.toList())
+                },
+                enabled = count > 0,
+                modifier = Modifier.fillMaxWidth().height(54.dp),
+                shape = RoundedCornerShape(27.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            ) {
+                Text(
+                    text = buttonLabel,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
 

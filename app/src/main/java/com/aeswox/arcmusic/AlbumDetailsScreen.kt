@@ -268,8 +268,7 @@ fun AlbumDetailsScreen(
                                     JellyButton(
                                         onClick = {
                                             AppHaptics.click()
-                                            val shuffled = sortedTracks.shuffled()
-                                            viewModel.setCurrentlyPlaying(shuffled.firstOrNull(), shuffled)
+                                            viewModel.playShuffled(sortedTracks)
                                         },
                                         modifier = Modifier.weight(1f).height(56.dp),
                                         colors = ButtonDefaults.buttonColors(containerColor = immersiveAccent, contentColor = Color.White),
@@ -300,8 +299,7 @@ fun AlbumDetailsScreen(
                             },
                             onShuffle = { 
                                 AppHaptics.click()
-                                val shuffled = sortedTracks.shuffled()
-                                viewModel.setCurrentlyPlaying(shuffled.firstOrNull(), shuffled) 
+                                viewModel.playShuffled(sortedTracks) 
                             },
                             onNavigateToArtist = onNavigateToArtist
                         )

@@ -911,8 +911,11 @@ class MusicRepository(
 
     suspend fun addTracksToPlaylist(playlistId: String, trackIds: List<String>) = withContext(Dispatchers.IO) {
         val currentTracks = playlistDao.getTracksForPlaylistById(playlistId).first()
+        val existingIds = currentTracks.mapTo(HashSet(currentTracks.size)) { it.id }
+        val newTrackIds = trackIds.distinct().filter { it !in existingIds }
+        if (newTrackIds.isEmpty()) return@withContext
         val startPosition = currentTracks.size
-        val playlistTracks = trackIds.mapIndexed { index, trackId ->
+        val playlistTracks = newTrackIds.mapIndexed { index, trackId ->
             PlaylistTrack(
                 playlistId = playlistId,
                 trackId = trackId,

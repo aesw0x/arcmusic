@@ -15,6 +15,7 @@
  */
 #include <android/log.h>
 #include <jni.h>
+#include <math.h>
 #include <stdlib.h>
 
 extern "C" {
@@ -65,6 +66,57 @@ extern "C" {
 static const AVSampleFormat OUTPUT_FORMAT_PCM_16BIT = AV_SAMPLE_FMT_S16;
 // Output format corresponding to AudioFormat.ENCODING_PCM_FLOAT.
 static const AVSampleFormat OUTPUT_FORMAT_PCM_FLOAT = AV_SAMPLE_FMT_FLT;
+
+// Soft makeup gain for FFmpeg-decoded Dolby (AC-3 / E-AC-3 / JOC) tracks.
+// FFmpeg skips Atmos object gain/dialnorm lift, leaving stereo downmixes quieter.
+// Linear +4.5 dB gain below 0.85, C1-continuous tanh soft-knee limiting up to 0.99.
+static const float DOLBY_MAKEUP_GAIN = 1.68f;
+static const float DOLBY_LIMITER_KNEE = 0.85f;
+static const float DOLBY_LIMITER_CEILING = 0.99f;
+static const float DOLBY_LIMITER_HEADROOM =
+    DOLBY_LIMITER_CEILING - DOLBY_LIMITER_KNEE;
+
+static inline bool isDolbyCodec(AVCodecID codecId) {
+  return codecId == AV_CODEC_ID_EAC3 || codecId == AV_CODEC_ID_AC3;
+}
+
+static inline float applyDolbySoftMakeupGain(float sample) {
+  const float x = sample * DOLBY_MAKEUP_GAIN;
+  const float absX = fabsf(x);
+  if (absX <= DOLBY_LIMITER_KNEE) {
+    return x;
+  }
+  const float excess = absX - DOLBY_LIMITER_KNEE;
+  const float limited =
+      DOLBY_LIMITER_KNEE +
+      DOLBY_LIMITER_HEADROOM * tanhf(excess / DOLBY_LIMITER_HEADROOM);
+  return x < 0.0f ? -limited : limited;
+}
+
+static void applyDolbyMakeupGainBuffer(uint8_t *buffer, int sampleCount,
+                                       int channelCount,
+                                       AVSampleFormat format) {
+  const int totalSamples = sampleCount * channelCount;
+  if (totalSamples <= 0) {
+    return;
+  }
+  if (format == OUTPUT_FORMAT_PCM_FLOAT) {
+    float *samples = reinterpret_cast<float *>(buffer);
+    for (int i = 0; i < totalSamples; ++i) {
+      samples[i] = applyDolbySoftMakeupGain(samples[i]);
+    }
+  } else if (format == OUTPUT_FORMAT_PCM_16BIT) {
+    int16_t *samples = reinterpret_cast<int16_t *>(buffer);
+    for (int i = 0; i < totalSamples; ++i) {
+      const float normalized = static_cast<float>(samples[i]) / 32768.0f;
+      const float boosted = applyDolbySoftMakeupGain(normalized);
+      long rounded = lroundf(boosted * 32767.0f);
+      if (rounded > 32767L) rounded = 32767L;
+      if (rounded < -32768L) rounded = -32768L;
+      samples[i] = static_cast<int16_t>(rounded);
+    }
+  }
+}
 
 static const int AUDIO_DECODER_ERROR_INVALID_DATA = -1;
 static const int AUDIO_DECODER_ERROR_OTHER = -2;
@@ -297,6 +349,10 @@ AVCodecContext *createContext(JNIEnv *env, const AVCodec *codec,
     context->sample_rate = rawSampleRate;
     av_channel_layout_default(&context->ch_layout, rawChannelCount);
   }
+  if (isDolbyCodec(context->codec_id) && context->priv_data) {
+    // Disable Dolby DRC attenuation so quiet tracks retain full headroom.
+    av_opt_set_double(context->priv_data, "drc_scale", 0.0, 0);
+  }
   context->err_recognition = AV_EF_IGNORE_ERR;
   int result = avcodec_open2(context, codec, NULL);
   if (result < 0) {
@@ -398,6 +454,10 @@ int decodePacket(AVCodecContext *context, AVPacket *packet,
       LOGE("Expected no samples remaining after resampling, but found %d.",
            available);
       return AUDIO_DECODER_ERROR_INVALID_DATA;
+    }
+    if (isDolbyCodec(context->codec_id) && result > 0) {
+      applyDolbyMakeupGainBuffer(outputBuffer, result, channelCount,
+                                 context->request_sample_fmt);
     }
     outputBuffer += bufferOutSize;
     outSize += bufferOutSize;

@@ -23,21 +23,23 @@ import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
 import com.aeswox.arcmusic.MainActivity
+import com.aeswox.arcmusic.db.MusicRepository
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
 import com.aeswox.arcmusic.data.SettingsRepository
 
 @AndroidEntryPoint
 @androidx.media3.common.util.UnstableApi
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
 
     companion object {
         private const val DOLBY_DIAG_TAG = "ArcDolbyDiag"
@@ -58,9 +60,12 @@ class PlaybackService : MediaSessionService() {
     @Inject
     lateinit var usbDacOutputManager: UsbDacOutputManager
 
+    @Inject
+    lateinit var repository: MusicRepository
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    private var mediaSession: MediaSession? = null
+    private var mediaSession: MediaLibrarySession? = null
     private lateinit var player: ExoPlayer
     private var audioManager: AudioManager? = null
     private var audioDuckingEnabled: Boolean = true
@@ -222,6 +227,18 @@ class PlaybackService : MediaSessionService() {
                     resumeOnFocusGain = false
                     abandonPlaybackAudioFocus()
                 }
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                refreshAutoCustomLayout()
+            }
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                refreshAutoCustomLayout()
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                refreshAutoCustomLayout()
             }
         })
 
@@ -409,9 +426,17 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        mediaSession = MediaSession.Builder(this, player)
+        val libraryCallback = AutoMediaLibraryCallback(
+            context = this,
+            repository = repository,
+            serviceScope = serviceScope,
+            onCustomLayoutInvalidated = { refreshAutoCustomLayout() }
+        )
+
+        mediaSession = MediaLibrarySession.Builder(this, player, libraryCallback)
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
+        refreshAutoCustomLayout()
 
         val notificationProvider = androidx.media3.session.DefaultMediaNotificationProvider.Builder(this).build()
         notificationProvider.setSmallIcon(com.aeswox.arcmusic.R.drawable.ic_notification)
@@ -472,7 +497,33 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+    private fun refreshAutoCustomLayout() {
+        val session = mediaSession ?: return
+        val currentTrackId = player.currentMediaItem?.mediaId
+        val shuffleEnabled = player.shuffleModeEnabled
+        val repeatMode = player.repeatMode
+        serviceScope.launch(Dispatchers.Main) {
+            val isFavorite = if (!currentTrackId.isNullOrBlank()) {
+                withContext(Dispatchers.IO) {
+                    runCatching { repository.getTrackById(currentTrackId)?.isFavorite == true }
+                        .getOrDefault(false)
+                }
+            } else {
+                false
+            }
+            if (mediaSession === session) {
+                session.setCustomLayout(
+                    AutoMediaLibraryCallback.buildCustomLayout(
+                        isFavorite = isFavorite,
+                        shuffleEnabled = shuffleEnabled,
+                        repeatMode = repeatMode
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
         return mediaSession
     }
 
