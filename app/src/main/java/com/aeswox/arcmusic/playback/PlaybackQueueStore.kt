@@ -8,6 +8,7 @@ import com.squareup.moshi.Moshi
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -146,12 +147,18 @@ class PlaybackQueueStore(private val storageFile: File) {
     constructor(@ApplicationContext context: Context) : this(File(context.filesDir, FILE_NAME))
 
     private val ioLock = Any()
+    private val writeSeqGenerator = AtomicLong(0L)
+    private var lastAppliedSeq: Long = 0L
     private val adapter = Moshi.Builder()
         .build()
         .adapter(SavedPlaybackQueue::class.java)
 
-    fun save(snapshot: SavedPlaybackQueue) {
+    fun nextWriteSeq(): Long = writeSeqGenerator.incrementAndGet()
+
+    fun save(snapshot: SavedPlaybackQueue, writeSeq: Long = nextWriteSeq()) {
         synchronized(ioLock) {
+            if (writeSeq < lastAppliedSeq) return
+            lastAppliedSeq = writeSeq
             runCatching {
                 val parent = storageFile.parentFile
                 if (parent != null && !parent.exists()) {
@@ -182,8 +189,10 @@ class PlaybackQueueStore(private val storageFile: File) {
         }
     }
 
-    fun clear() {
+    fun clear(writeSeq: Long = nextWriteSeq()) {
         synchronized(ioLock) {
+            if (writeSeq < lastAppliedSeq) return
+            lastAppliedSeq = writeSeq
             runCatching {
                 val tempFile = File(storageFile.parentFile, "${storageFile.name}.tmp")
                 if (tempFile.exists()) tempFile.delete()

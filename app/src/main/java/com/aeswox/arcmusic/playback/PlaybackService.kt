@@ -239,7 +239,7 @@ class PlaybackService : MediaLibraryService() {
                 positionCheckpointJob?.cancel()
                 positionCheckpointJob = null
                 if (isPlaying) {
-                    if (ffmpegEac3Enabled && dolbyGainJob == null) {
+                    if (ffmpegEac3Enabled && dolbyGainJob?.isActive != true) {
                         val currentPath = player.currentMediaItem?.localConfiguration?.uri?.path
                         if (!currentPath.isNullOrBlank() && dolbyTrackGainAnalyzer.getCachedGain(currentPath) == null) {
                             syncDolbyTrackGainForCurrentItem()
@@ -769,14 +769,15 @@ class PlaybackService : MediaLibraryService() {
             if (debounceMs > 0L) delay(debounceMs)
             if (!hasFinishedInitialRestore || isRestoringQueue || isReleasing) return@launch
             val snapshot = captureCurrentQueueSnapshot()
+            val shouldClear = snapshot == null && hadActiveQueueInSession
+            if (shouldClear) hadActiveQueueInSession = false
+            if (snapshot == null && !shouldClear) return@launch
+            val seq = queueStore.nextWriteSeq()
             withContext(Dispatchers.IO) {
                 if (snapshot == null) {
-                    if (hadActiveQueueInSession) {
-                        queueStore.clear()
-                        hadActiveQueueInSession = false
-                    }
+                    queueStore.clear(seq)
                 } else {
-                    queueStore.save(snapshot)
+                    queueStore.save(snapshot, seq)
                 }
             }
         }
@@ -787,13 +788,14 @@ class PlaybackService : MediaLibraryService() {
         saveQueueJob?.cancel()
         saveQueueJob = null
         val snapshot = captureCurrentQueueSnapshot()
+        val shouldClear = snapshot == null && hadActiveQueueInSession
+        if (shouldClear) hadActiveQueueInSession = false
+        if (snapshot == null && !shouldClear) return
+        val seq = queueStore.nextWriteSeq()
         if (snapshot == null) {
-            if (hadActiveQueueInSession) {
-                queueStore.clear()
-                hadActiveQueueInSession = false
-            }
+            queueStore.clear(seq)
         } else {
-            queueStore.save(snapshot)
+            queueStore.save(snapshot, seq)
         }
     }
 
@@ -809,6 +811,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         flushQueueSaveSync()
         isReleasing = true
+        pendingResumptionState = null
         restoreQueueJob?.cancel()
         restoreQueueJob = null
         saveQueueJob?.cancel()

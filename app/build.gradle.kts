@@ -29,8 +29,8 @@ android {
     applicationId = "com.aeswox.arcmusic"
     minSdk = 31
     targetSdk = 36
-    versionCode = 36
-    versionName = "2.7.3"
+    versionCode = 37
+    versionName = "2.7.4"
     multiDexEnabled = true
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

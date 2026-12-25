@@ -184,4 +184,25 @@ class PlaybackQueueStoreTest {
         assertNull(resolved.shuffleOrder)
         assertEquals(Player.REPEAT_MODE_OFF, resolved.repeatMode)
     }
+
+    @Test
+    fun storeDropsOutOfOrderStaleSavesAndClears() {
+        val file = File(tempFolder.root, "playback_queue.json")
+        val store = PlaybackQueueStore(file)
+
+        val olderSnapshot = SavedPlaybackQueue(trackIds = listOf("a"), currentIndex = 0, positionMs = 1_000L)
+        val newerSnapshot = SavedPlaybackQueue(trackIds = listOf("a", "b"), currentIndex = 1, positionMs = 25_000L)
+
+        val seq1 = store.nextWriteSeq()
+        val seq2 = store.nextWriteSeq()
+        val seq3 = store.nextWriteSeq()
+
+        store.save(newerSnapshot, seq2)
+        store.save(olderSnapshot, seq1)
+        assertEquals(newerSnapshot, store.load())
+
+        store.clear(seq3)
+        store.save(olderSnapshot, seq1)
+        assertNull(store.load())
+    }
 }
