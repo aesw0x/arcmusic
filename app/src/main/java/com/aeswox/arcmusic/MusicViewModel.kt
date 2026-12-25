@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 
@@ -2097,18 +2098,23 @@ class MusicViewModel @Inject constructor(
         // Fires when index changes to the last item so we queue the next song in advance.
         // ExoPlayer will auto-advance naturally once the current track finishes.
         viewModelScope.launch {
-            musicPlayerConnection.currentMediaItemIndex.collect { currentIndex ->
-                val currentQueueSize = musicPlayerConnection.getMediaItemCount()
-                if (currentQueueSize == 0) return@collect
+            combine(
+                musicPlayerConnection.currentMediaItemIndex,
+                musicPlayerConnection.isPlaying
+            ) { currentIndex, playing -> currentIndex to playing }
+                .distinctUntilChanged()
+                .collect { (currentIndex, playing) ->
+                    if (!playing) return@collect
+                    val currentQueueSize = musicPlayerConnection.getMediaItemCount()
+                    if (currentQueueSize == 0) return@collect
 
-                if (currentIndex == currentQueueSize - 1 &&
-                    musicPlayerConnection.isPlaying.value &&
-                    autoplayEnabled.value &&
-                    musicPlayerConnection.repeatMode.value != androidx.media3.common.Player.REPEAT_MODE_ALL
-                ) {
-                    resolveAutoplay(skipAfterAppend = false)
+                    if (currentIndex == currentQueueSize - 1 &&
+                        autoplayEnabled.value &&
+                        musicPlayerConnection.repeatMode.value != androidx.media3.common.Player.REPEAT_MODE_ALL
+                    ) {
+                        resolveAutoplay(skipAfterAppend = false)
+                    }
                 }
-            }
         }
 
         // ── Listener 2: Advance when queue is fully exhausted (STATE_ENDED) ────────────

@@ -80,6 +80,8 @@ class PlaybackService : MediaLibraryService() {
     private val dolbyTrackGainAnalyzer = DolbyTrackGainAnalyzer()
     private var dolbyGainJob: kotlinx.coroutines.Job? = null
     private var hasFinishedInitialRestore: Boolean = false
+    private var hadActiveQueueInSession: Boolean = false
+    private var pendingResumptionState: PendingResumptionPlaybackState? = null
     private var isRestoringQueue: Boolean = false
     private var clientTouchedQueue: Boolean = false
     private var isReleasing: Boolean = false
@@ -237,6 +239,12 @@ class PlaybackService : MediaLibraryService() {
                 positionCheckpointJob?.cancel()
                 positionCheckpointJob = null
                 if (isPlaying) {
+                    if (ffmpegEac3Enabled && dolbyGainJob == null) {
+                        val currentPath = player.currentMediaItem?.localConfiguration?.uri?.path
+                        if (!currentPath.isNullOrBlank() && dolbyTrackGainAnalyzer.getCachedGain(currentPath) == null) {
+                            syncDolbyTrackGainForCurrentItem()
+                        }
+                    }
                     positionCheckpointJob = serviceScope.launch {
                         while (isActive) {
                             delay(15_000L)
@@ -263,9 +271,13 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
-                if (!isRestoringQueue && player.mediaItemCount > 0) {
-                    clientTouchedQueue = true
-                    hasFinishedInitialRestore = true
+                if (player.mediaItemCount > 0) {
+                    hadActiveQueueInSession = true
+                    applyPendingResumptionStateIfReady()
+                    if (!isRestoringQueue) {
+                        clientTouchedQueue = true
+                        hasFinishedInitialRestore = true
+                    }
                 }
                 scheduleQueueSave(300L)
             }
@@ -493,6 +505,10 @@ class PlaybackService : MediaLibraryService() {
             onClientTouchedQueue = {
                 clientTouchedQueue = true
                 restoreQueueJob?.cancel()
+            },
+            onPendingResumptionState = { state ->
+                pendingResumptionState = state
+                applyPendingResumptionStateIfReady()
             }
         )
 
@@ -639,6 +655,23 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun applyPendingResumptionStateIfReady() {
+        val pending = pendingResumptionState ?: return
+        if (player.mediaItemCount != pending.expectedItemCount) return
+        pendingResumptionState = null
+        val order = pending.shuffleOrder
+        if (order != null && order.size == player.mediaItemCount) {
+            player.setShuffleOrder(
+                androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                    order,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+        player.shuffleModeEnabled = pending.shuffleEnabled
+        player.repeatMode = pending.repeatMode
+    }
+
     private fun restoreSavedQueueAsync() {
         restoreQueueJob = serviceScope.launch {
             try {
@@ -666,6 +699,7 @@ class PlaybackService : MediaLibraryService() {
                         isRestoringQueue = true
                         try {
                             player.setMediaItems(mediaItems, resolved.startIndex, resolved.startPositionMs)
+                            hadActiveQueueInSession = true
                             val shuffleOrder = resolved.shuffleOrder
                             if (shuffleOrder != null && shuffleOrder.size == mediaItems.size) {
                                 player.setShuffleOrder(
@@ -684,14 +718,13 @@ class PlaybackService : MediaLibraryService() {
                         }
                     }
                 }
+                if (!isReleasing) {
+                    hasFinishedInitialRestore = true
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 Log.e("PlaybackService", "Failed to restore saved playback queue", e)
-            } finally {
-                if (!isReleasing) {
-                    hasFinishedInitialRestore = true
-                }
             }
         }
     }
@@ -738,7 +771,10 @@ class PlaybackService : MediaLibraryService() {
             val snapshot = captureCurrentQueueSnapshot()
             withContext(Dispatchers.IO) {
                 if (snapshot == null) {
-                    queueStore.clear()
+                    if (hadActiveQueueInSession) {
+                        queueStore.clear()
+                        hadActiveQueueInSession = false
+                    }
                 } else {
                     queueStore.save(snapshot)
                 }
@@ -752,7 +788,10 @@ class PlaybackService : MediaLibraryService() {
         saveQueueJob = null
         val snapshot = captureCurrentQueueSnapshot()
         if (snapshot == null) {
-            queueStore.clear()
+            if (hadActiveQueueInSession) {
+                queueStore.clear()
+                hadActiveQueueInSession = false
+            }
         } else {
             queueStore.save(snapshot)
         }

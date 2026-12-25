@@ -32,13 +32,22 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @UnstableApi
+data class PendingResumptionPlaybackState(
+    val expectedItemCount: Int,
+    val shuffleOrder: IntArray?,
+    val shuffleEnabled: Boolean,
+    val repeatMode: Int
+)
+
+@UnstableApi
 class AutoMediaLibraryCallback(
     private val context: Context,
     private val repository: MusicRepository,
     private val serviceScope: CoroutineScope,
     private val queueStore: PlaybackQueueStore,
     private val onCustomLayoutInvalidated: () -> Unit,
-    private val onClientTouchedQueue: () -> Unit = {}
+    private val onClientTouchedQueue: () -> Unit = {},
+    private val onPendingResumptionState: (PendingResumptionPlaybackState?) -> Unit = {}
 ) : MediaLibrarySession.Callback {
 
     companion object {
@@ -328,6 +337,7 @@ class AutoMediaLibraryCallback(
         startPositionMs: Long
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
         onClientTouchedQueue()
+        onPendingResumptionState(null)
         // Leave Phone-originated queues completely untouched when URIs are already populated.
         if (mediaItems.isNotEmpty() && mediaItems.all { it.localConfiguration?.uri != null }) {
             return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
@@ -378,6 +388,7 @@ class AutoMediaLibraryCallback(
         mediaItems: MutableList<MediaItem>
     ): ListenableFuture<MutableList<MediaItem>> {
         onClientTouchedQueue()
+        onPendingResumptionState(null)
         if (mediaItems.isNotEmpty() && mediaItems.all { it.localConfiguration?.uri != null }) {
             return Futures.immediateFuture(mediaItems)
         }
@@ -436,8 +447,14 @@ class AutoMediaLibraryCallback(
                 )
                 if (resolved != null && resolved.items.isNotEmpty()) {
                     serviceScope.launch(Dispatchers.Main) {
-                        mediaSession.player.repeatMode = resolved.repeatMode
-                        mediaSession.player.shuffleModeEnabled = resolved.shuffleEnabled
+                        onPendingResumptionState(
+                            PendingResumptionPlaybackState(
+                                expectedItemCount = resolved.items.size,
+                                shuffleOrder = resolved.shuffleOrder,
+                                shuffleEnabled = resolved.shuffleEnabled,
+                                repeatMode = resolved.repeatMode
+                            )
+                        )
                     }
                     return@futureOnIo MediaSession.MediaItemsWithStartPosition(
                         resolved.items.map { it.toPlaybackMediaItem() },

@@ -123,7 +123,12 @@ class MusicPlayerConnection @Inject constructor(
                 _currentlyPlayingItem.value = it.currentMediaItem
                 _currentMediaItemIndex.value = it.currentMediaItemIndex
                 _currentPosition.value = it.currentPosition.coerceAtLeast(0L)
-                if (it.duration > 0) _duration.value = it.duration
+                val initialDur = it.duration
+                if (initialDur > 0) {
+                    _duration.value = initialDur
+                } else if (it.currentMediaItem != null) {
+                    _duration.value = it.currentMediaItem?.mediaMetadata?.extras?.getLong("durationMs") ?: 0L
+                }
                 val items = mutableListOf<MediaItem>()
                 for (i in 0 until it.mediaItemCount) {
                     items.add(it.getMediaItemAt(i))
@@ -184,6 +189,18 @@ class MusicPlayerConnection @Inject constructor(
                 Player.STATE_READY -> PlaybackState.READY
                 Player.STATE_ENDED -> PlaybackState.ENDED
                 else -> PlaybackState.IDLE
+            }
+
+            if (playbackState == Player.STATE_READY) {
+                mediaController?.let { controller ->
+                    val dur = controller.duration
+                    if (dur > 0) {
+                        _duration.value = dur
+                    }
+                    if (!controller.isPlaying) {
+                        _currentPosition.value = controller.currentPosition.coerceAtLeast(0L)
+                    }
+                }
             }
 
             // Natural track completion — mark the most recent history row as completed
