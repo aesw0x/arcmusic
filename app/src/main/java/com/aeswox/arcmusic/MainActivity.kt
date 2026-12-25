@@ -468,13 +468,6 @@ class MainActivity : ComponentActivity() {
                     )
                 ) {
                     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                        val homeScale = if (isSplashDismissed) 1f else {
-                            0.95f + (0.05f * ((splashProgress.value - 1.6f) / 0.4f).coerceIn(0f, 1f))
-                        }
-                        val homeAlpha = if (isSplashDismissed) 1f else {
-                            ((splashProgress.value - 1.6f) / 0.4f).coerceIn(0f, 1f)
-                        }
-                        
                         val blurRadius by androidx.compose.animation.core.animateDpAsState(
                             targetValue = if (updateResult != null) 8.dp else 0.dp,
                             animationSpec = androidx.compose.animation.core.tween(
@@ -486,9 +479,17 @@ class MainActivity : ComponentActivity() {
                         
                         Scaffold(
                             modifier = Modifier.fillMaxSize().graphicsLayer {
-                                scaleX = homeScale
-                                scaleY = homeScale
-                                alpha = homeAlpha
+                                if (isSplashDismissed) {
+                                    scaleX = 1f
+                                    scaleY = 1f
+                                    alpha = 1f
+                                } else {
+                                    val t = ((splashProgress.value - 1.6f) / 0.4f).coerceIn(0f, 1f)
+                                    val scale = 0.95f + (0.05f * t)
+                                    scaleX = scale
+                                    scaleY = scale
+                                    alpha = t
+                                }
                             }.then(
                                 if (blurRadius > 0.dp) Modifier.blur(blurRadius) else Modifier
                             ),
@@ -505,13 +506,10 @@ class MainActivity : ComponentActivity() {
                     val isMiniPlayerVisible by viewModel.isMiniPlayerVisible.collectAsState()
                     val nowPlayingStyle by viewModel.nowPlayingStyle.collectAsState()
                     val dynamicColorsEnabled by viewModel.dynamicColorsEnabled.collectAsState()
-                    val artworkUrl = if (dynamicColorsEnabled && isMiniPlayerVisible) currentlyPlaying?.artworkUri ?: currentlyPlaying?.albumId?.let { "content://media/external/audio/albumart/$it" } else null
+                    val artworkUrl = if (isSplashDismissed && dynamicColorsEnabled && isMiniPlayerVisible) currentlyPlaying?.artworkUri ?: currentlyPlaying?.albumId?.let { "content://media/external/audio/albumart/$it" } else null
                     val glowColor by rememberDominantColor(imageUrl = artworkUrl, defaultColor = Color(0xFF5E90A7))
                     
-                    val effectiveGlowIntensity = if (isSplashDismissed) glowIntensity else {
-                        val bloomProgress = ((splashProgress.value - 1.6f) / 0.4f).coerceIn(0f, 1f)
-                        glowIntensity * bloomProgress
-                    }
+                    val effectiveGlowIntensity = glowIntensity
 
                     val hasCompletedOnboarding by viewModel.hasCompletedOnboarding.collectAsState()
                     if (hasCompletedOnboarding == null) {
@@ -674,7 +672,7 @@ class MainActivity : ComponentActivity() {
 
                     // Animate the mini-player's height contribution to content padding so
                     // lists don't jump when the player appears / disappears.
-                    val rawMiniPlayerHeightContrib = if (isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism") 80.dp else 0.dp
+                    val rawMiniPlayerHeightContrib = if (isSplashDismissed && isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism") 80.dp else 0.dp
                     val animMiniPlayerHeightContrib by animateDpAsState(
                         targetValue = rawMiniPlayerHeightContrib,
                         animationSpec = spring(
@@ -694,7 +692,7 @@ class MainActivity : ComponentActivity() {
                                 
                                 com.aeswox.arcmusic.ui.components.PlayerBottomSheet(
                                     isExpanded = isPlayerExpanded,
-                                    isVisible = isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism",
+                                    isVisible = isSplashDismissed && isMiniPlayerVisible && currentlyPlaying != null && currentRoute != "onboarding" && currentRoute != "arc_prism",
                                     onExpand = { viewModel.setPlayerExpanded(true) },
                                     onCollapse = { viewModel.setPlayerExpanded(false) },
                                     onSwipeUp = null, // Queue is now in-screen inside ArcNowPlayingScreen
@@ -706,7 +704,7 @@ class MainActivity : ComponentActivity() {
                                     bottomOffsetProvider = { bottomOffsetState.value },
                                     miniPlayerContent = {
                                         val activeTrack = currentlyPlaying
-                                        if (isMiniPlayerVisible && activeTrack != null && currentRoute != "onboarding" && currentRoute != "arc_prism") {
+                                        if (isSplashDismissed && isMiniPlayerVisible && activeTrack != null && currentRoute != "onboarding" && currentRoute != "arc_prism") {
                                             MiniPlayer(
                                                 title = activeTrack.title,
                                                 artist = activeTrack.artist,
@@ -1816,13 +1814,12 @@ class MainActivity : ComponentActivity() {
             }
             
             if (!isSplashDismissed) {
-                val splashAlpha = if (splashProgress.value > 1.8f) {
-                    1f - ((splashProgress.value - 1.8f) / 0.2f).coerceIn(0f, 1f)
-                } else 1f
-                
                 com.aeswox.arcmusic.ui.components.AnimatedSplashScreen(
-                    progress = splashProgress.value,
-                    modifier = Modifier.graphicsLayer { alpha = splashAlpha }
+                    progressProvider = { splashProgress.value },
+                    modifier = Modifier.graphicsLayer {
+                        val p = splashProgress.value
+                        alpha = if (p > 1.8f) 1f - ((p - 1.8f) / 0.2f).coerceIn(0f, 1f) else 1f
+                    }
                 )
             }
         } // end Box A (AnimatedSplashScreen container)

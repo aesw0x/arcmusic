@@ -1922,9 +1922,10 @@ class MusicViewModel @Inject constructor(
         previousQueueSummary = combine(
             queueStore.savedQueueFlow,
             currentlyPlaying,
+            isLibraryLoaded,
             libraryTracks
-        ) { saved, activeTrack, tracks ->
-            val eligible = if (activeTrack == null && saved != null && saved.dismissed && saved.trackIds.isNotEmpty()) {
+        ) { saved, activeTrack, loaded, tracks ->
+            val eligible = if (loaded && activeTrack == null && saved != null && saved.dismissed && saved.trackIds.isNotEmpty()) {
                 saved
             } else {
                 null
@@ -1936,12 +1937,23 @@ class MusicViewModel @Inject constructor(
                 if (saved == null) return@map null
                 withContext(Dispatchers.IO) {
                     val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
-                    val resolved = com.aeswox.arcmusic.playback.resolveRestoredQueue(
+                    val fastResolved = com.aeswox.arcmusic.playback.resolveRestoredQueue(
                         saved = saved,
                         tracksById = tracksById,
                         durationOf = { it.durationMs },
-                        isAvailable = { it.filePath.isNotBlank() && java.io.File(it.filePath).exists() }
+                        isAvailable = { it.filePath.isNotBlank() }
                     ) ?: return@withContext null
+                    val fastActivePath = fastResolved.items[fastResolved.startIndex].filePath
+                    val resolved = if (java.io.File(fastActivePath).exists()) {
+                        fastResolved
+                    } else {
+                        com.aeswox.arcmusic.playback.resolveRestoredQueue(
+                            saved = saved,
+                            tracksById = tracksById,
+                            durationOf = { it.durationMs },
+                            isAvailable = { it.filePath.isNotBlank() && java.io.File(it.filePath).exists() }
+                        ) ?: return@withContext null
+                    }
                     val activeTrack = resolved.items[resolved.startIndex]
                     PreviousQueueSummary(
                         currentTrackTitle = activeTrack.title,

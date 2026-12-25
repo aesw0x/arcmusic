@@ -37,11 +37,13 @@ import kotlin.math.sin
  */
 @Composable
 fun AnimatedSplashScreen(
-    progress: Float,
+    progressProvider: () -> Float,
     modifier: Modifier = Modifier
 ) {
     val bgColor = androidx.compose.material3.MaterialTheme.colorScheme.background
     val arcColor = androidx.compose.material3.MaterialTheme.colorScheme.onBackground
+    val path = remember { Path() }
+    val buffers = remember { ArcMarkBuffers(totalSamples = 200) }
 
     Box(
         modifier = modifier
@@ -50,9 +52,22 @@ fun AnimatedSplashScreen(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(120.dp)) {
-            drawArcMark(sweepFraction = progress, arcColor = arcColor)
+            drawArcMark(
+                sweepFraction = progressProvider(),
+                arcColor = arcColor,
+                path = path,
+                buffers = buffers
+            )
         }
     }
+}
+
+private class ArcMarkBuffers(val totalSamples: Int) {
+    private val capacity = totalSamples + 1
+    val outerX = FloatArray(capacity)
+    val outerY = FloatArray(capacity)
+    val innerX = FloatArray(capacity)
+    val innerY = FloatArray(capacity)
 }
 
 /**
@@ -60,7 +75,12 @@ fun AnimatedSplashScreen(
  * on a 108-unit design grid, scaled to fill the Canvas. sweepFraction 0..1 controls
  * how much of the arc has been "drawn" so far.
  */
-private fun DrawScope.drawArcMark(sweepFraction: Float, arcColor: Color) {
+private fun DrawScope.drawArcMark(
+    sweepFraction: Float,
+    arcColor: Color,
+    path: Path,
+    buffers: ArcMarkBuffers
+) {
     if (sweepFraction <= 0f) return
 
     val gridSize = 108f
@@ -76,21 +96,24 @@ private fun DrawScope.drawArcMark(sweepFraction: Float, arcColor: Color) {
     val fullSweep = endDeg - startDeg
     val midDeg = (startDeg + endDeg) / 2f
 
-    val totalSamples = 1200
+    val totalSamples = buffers.totalSamples
     val drawProgress = sweepFraction.coerceIn(0f, 1f)
     val eraseProgress = (sweepFraction - 1f).coerceIn(0f, 1f)
-    
+
     val visibleSamplesDraw = (totalSamples * drawProgress).toInt()
     val visibleSamplesErase = (totalSamples * eraseProgress).toInt()
-    
+
     if (visibleSamplesErase >= visibleSamplesDraw && visibleSamplesDraw > 0) return
 
-    val visibleSamplesCount = visibleSamplesDraw - visibleSamplesErase
-    if (visibleSamplesCount <= 0) return
+    val count = visibleSamplesDraw - visibleSamplesErase + 1
+    if (count <= 1) return
 
-    val outerPoints = ArrayList<Offset>(visibleSamplesCount + 1)
-    val innerPoints = ArrayList<Offset>(visibleSamplesCount + 1)
+    val outerX = buffers.outerX
+    val outerY = buffers.outerY
+    val innerX = buffers.innerX
+    val innerY = buffers.innerY
 
+    var k = 0
     for (i in visibleSamplesErase..visibleSamplesDraw) {
         val tt = i / totalSamples.toFloat()
         val deg = startDeg + fullSweep * tt
@@ -103,36 +126,51 @@ private fun DrawScope.drawArcMark(sweepFraction: Float, arcColor: Color) {
 
         val rOut = R + w / 2f
         val rIn = R - w / 2f
+        val cosRad = cos(rad)
+        val sinRad = sin(rad)
 
-        outerPoints.add(Offset(cx + rOut * cos(rad), cy + rOut * sin(rad)))
-        innerPoints.add(Offset(cx + rIn * cos(rad), cy + rIn * sin(rad)))
+        outerX[k] = cx + rOut * cosRad
+        outerY[k] = cy + rOut * sinRad
+        innerX[k] = cx + rIn * cosRad
+        innerY[k] = cy + rIn * sinRad
+        k++
     }
 
-    val path = Path().apply {
-        moveTo(outerPoints[0].x, outerPoints[0].y)
-        for (p in outerPoints.drop(1)) lineTo(p.x, p.y)
-        for (p in innerPoints.reversed()) lineTo(p.x, p.y)
-        close()
+    val lastIdx = k - 1
+    path.reset()
+    path.moveTo(outerX[0], outerY[0])
+    for (idx in 1..lastIdx) {
+        path.lineTo(outerX[idx], outerY[idx])
     }
+    for (idx in lastIdx downTo 0) {
+        path.lineTo(innerX[idx], innerY[idx])
+    }
+    path.close()
     drawPath(path, color = arcColor)
 
     val tipRadius = (baseW / 2f) * scale
-    
+
     // Trailing edge cap
     if (eraseProgress < 1f) {
-        val centerFirst = Offset(
-            (outerPoints.first().x + innerPoints.first().x) / 2f,
-            (outerPoints.first().y + innerPoints.first().y) / 2f
+        drawCircle(
+            arcColor,
+            radius = tipRadius,
+            center = Offset(
+                (outerX[0] + innerX[0]) / 2f,
+                (outerY[0] + innerY[0]) / 2f
+            )
         )
-        drawCircle(arcColor, radius = tipRadius, center = centerFirst)
     }
-    
+
     // Leading edge cap (only fully rounded when finished drawing, but before erased)
     if (drawProgress >= 0.999f && eraseProgress < 1f) {
-        val centerLast = Offset(
-            (outerPoints.last().x + innerPoints.last().x) / 2f,
-            (outerPoints.last().y + innerPoints.last().y) / 2f
+        drawCircle(
+            arcColor,
+            radius = tipRadius,
+            center = Offset(
+                (outerX[lastIdx] + innerX[lastIdx]) / 2f,
+                (outerY[lastIdx] + innerY[lastIdx]) / 2f
+            )
         )
-        drawCircle(arcColor, radius = tipRadius, center = centerLast)
     }
 }

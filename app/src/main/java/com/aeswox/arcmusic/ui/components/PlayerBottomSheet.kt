@@ -279,15 +279,17 @@ private fun PlayerBottomSheetOverlay(
                 }
 
                 // ── Expanded Player Content ───────────────────────────────────
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .requiredHeight(with(density) { screenHeightPx.toDp() })
-                        .zIndex(if (expansionFraction >= 0.5f) 1f else 0f)
-                        .graphicsLayer { alpha = ((expansionFraction - 0.10f) / 0.55f).coerceIn(0f, 1f) }
-                        .clip(sheetShape)
-                ) {
-                    nowPlayingContent()
+                if (isExpanded || expansionFraction > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .requiredHeight(with(density) { screenHeightPx.toDp() })
+                            .zIndex(if (expansionFraction >= 0.5f) 1f else 0f)
+                            .graphicsLayer { alpha = ((expansionFraction - 0.10f) / 0.55f).coerceIn(0f, 1f) }
+                            .clip(sheetShape)
+                    ) {
+                        nowPlayingContent()
+                    }
                 }
             }
         }

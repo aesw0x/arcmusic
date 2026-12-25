@@ -674,19 +674,39 @@ class PlaybackService : MediaLibraryService() {
         player.repeatMode = pending.repeatMode
     }
 
+    private fun resolveQueueWithFastAvailabilityCheck(
+        saved: SavedPlaybackQueue,
+        tracksById: Map<String, com.aeswox.arcmusic.db.entities.Track>
+    ): ResolvedPlaybackQueue<com.aeswox.arcmusic.db.entities.Track>? {
+        val fastResolved = resolveRestoredQueue(
+            saved = saved,
+            tracksById = tracksById,
+            durationOf = { it.durationMs },
+            isAvailable = { it.filePath.isNotBlank() }
+        ) ?: return null
+        val activePath = fastResolved.items[fastResolved.startIndex].filePath
+        if (File(activePath).exists()) {
+            return fastResolved
+        }
+        return resolveRestoredQueue(
+            saved = saved,
+            tracksById = tracksById,
+            durationOf = { it.durationMs },
+            isAvailable = { it.filePath.isNotBlank() && File(it.filePath).exists() }
+        )
+    }
+
     private fun restoreSavedQueueAsync() {
         restoreQueueJob = serviceScope.launch {
             try {
+                // Yield past frame 0 so initial Activity + splash animation start uncontended
+                delay(250L)
                 val restored = withContext(Dispatchers.IO) {
                     val saved = queueStore.load() ?: return@withContext null
                     if (saved.dismissed || saved.trackIds.isEmpty()) return@withContext null
                     val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
-                    val resolved = resolveRestoredQueue(
-                        saved = saved,
-                        tracksById = tracksById,
-                        durationOf = { it.durationMs },
-                        isAvailable = { it.filePath.isNotBlank() && File(it.filePath).exists() }
-                    ) ?: return@withContext null
+                    val resolved = resolveQueueWithFastAvailabilityCheck(saved, tracksById)
+                        ?: return@withContext null
                     val mediaItems = resolved.items.map { it.toPlaybackMediaItem() }
                     resolved to mediaItems
                 }
@@ -772,12 +792,8 @@ class PlaybackService : MediaLibraryService() {
                     val saved = queueStore.load() ?: return@withContext null
                     if (saved.trackIds.isEmpty()) return@withContext null
                     val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
-                    val resolved = resolveRestoredQueue(
-                        saved = saved,
-                        tracksById = tracksById,
-                        durationOf = { it.durationMs },
-                        isAvailable = { it.filePath.isNotBlank() && File(it.filePath).exists() }
-                    ) ?: return@withContext null
+                    val resolved = resolveQueueWithFastAvailabilityCheck(saved, tracksById)
+                        ?: return@withContext null
                     val mediaItems = resolved.items.map { it.toPlaybackMediaItem() }
                     resolved to mediaItems
                 }
