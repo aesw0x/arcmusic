@@ -698,9 +698,8 @@ class MainActivity : ComponentActivity() {
                                     onExpand = { viewModel.setPlayerExpanded(true) },
                                     onCollapse = { viewModel.setPlayerExpanded(false) },
                                     onSwipeUp = null, // Queue is now in-screen inside ArcNowPlayingScreen
-                                    onMiniPlayerDismiss = { 
-                                        viewModel.setMiniPlayerVisible(false)
-                                        viewModel.pause()
+                                    onMiniPlayerDismiss = {
+                                        viewModel.dismissMiniPlayer()
                                     },
                                     miniPlayerHeight = 80.dp,
                                     bottomOffset = rawBottomOffset,
@@ -721,9 +720,8 @@ class MainActivity : ComponentActivity() {
                                                 onPlayPauseClick = { viewModel.togglePlayPause() },
                                                 onSkipNextClick = { viewModel.skipToNext() },
                                                 onClick = { viewModel.setPlayerExpanded(true) },
-                                                onDismiss = { 
-                                                    viewModel.setMiniPlayerVisible(false)
-                                                    viewModel.pause()
+                                                onDismiss = {
+                                                    viewModel.dismissMiniPlayer()
                                                 },
                                                 animatedVisibilityScope = null,
                                                 horizontalPadding = 0.dp,
@@ -2927,8 +2925,9 @@ modifier = Modifier.physicsBounceOverscroll(isHorizontal = true),
 fun RecentlyPlayedSection(modifier: Modifier = Modifier, onSongClick: (Track, List<Track>?) -> Unit = { _, _ -> }) {
     val viewModel: MusicViewModel = hiltViewModel()
     val songs by viewModel.recentlyPlayed.collectAsState()
+    val previousQueue by viewModel.previousQueueSummary.collectAsState()
     
-    if (songs.isEmpty()) return
+    if (songs.isEmpty() && previousQueue == null) return
     
     Column(
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -2947,11 +2946,85 @@ fun RecentlyPlayedSection(modifier: Modifier = Modifier, onSongClick: (Track, Li
             Column(
                 modifier = Modifier.padding(vertical = 12.dp)
             ) {
+                previousQueue?.let { prev ->
+                    PreviousQueueItem(
+                        summary = prev,
+                        onClick = { viewModel.resumePreviousQueue() }
+                    )
+                    if (songs.isNotEmpty()) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
+                        )
+                    }
+                }
                 songs.forEach { song ->
                     RecentlyPlayedItem(song, onSongClick = { s -> onSongClick(s, songs) })
                 }
             }
         }
+    }
+}
+
+@Composable
+fun PreviousQueueItem(summary: PreviousQueueSummary, onClick: () -> Unit = {}) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .jellyClick { onClick() }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!summary.artworkUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = summary.artworkUrl,
+                    contentDescription = "Resume Previous Queue",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f))
+            )
+            Icon(
+                imageVector = Icons.Filled.PlayArrow,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Resume Previous Queue",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${summary.currentTrackTitle} · ${summary.trackCount} ${if (summary.trackCount == 1) "song" else "songs"}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = formatDuration(if (summary.positionMs >= 1000L) summary.positionMs else summary.durationMs),
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+        )
     }
 }
 

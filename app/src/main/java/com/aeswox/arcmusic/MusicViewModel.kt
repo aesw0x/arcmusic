@@ -216,11 +216,21 @@ sealed class CollectionGrowthUiState {
 
 enum class ThemeMode { System, Light, Dark }
 
+data class PreviousQueueSummary(
+    val currentTrackTitle: String,
+    val currentTrackArtist: String,
+    val artworkUrl: String?,
+    val trackCount: Int,
+    val positionMs: Long,
+    val durationMs: Long
+)
+
 @HiltViewModel
 class MusicViewModel @Inject constructor(
     @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
     private val repository: MusicRepository,
     private val musicPlayerConnection: com.aeswox.arcmusic.playback.MusicPlayerConnection,
+    private val queueStore: com.aeswox.arcmusic.playback.PlaybackQueueStore,
     private val lyricsRepository: com.aeswox.arcmusic.data.repository.LyricsRepository,
     private val settingsRepository: com.aeswox.arcmusic.data.SettingsRepository,
     private val artworkRepository: com.aeswox.arcmusic.data.network.ArtworkRepository,
@@ -238,6 +248,7 @@ class MusicViewModel @Inject constructor(
 
     val randomPicks: StateFlow<List<Track>>
     val recentlyPlayed: StateFlow<List<Track>>
+    val previousQueueSummary: StateFlow<PreviousQueueSummary?>
     val homescreenRecommendations: StateFlow<List<GrowthCard>>
 
     // ── Autoplay state (class-level so skipToNext() can access resolveAutoplay) ──
@@ -1164,6 +1175,17 @@ class MusicViewModel @Inject constructor(
     fun clearQueue() {
         musicPlayerConnection.clearQueue()
     }
+
+    fun dismissMiniPlayer() {
+        setMiniPlayerVisible(false)
+        setPlayerExpanded(false)
+        musicPlayerConnection.dismissMiniPlayerToPreviousQueue()
+    }
+
+    fun resumePreviousQueue() {
+        setMiniPlayerVisible(true)
+        musicPlayerConnection.resumePreviousQueue()
+    }
     
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
         musicPlayerConnection.moveQueueItem(fromIndex, toIndex)
@@ -1834,6 +1856,9 @@ class MusicViewModel @Inject constructor(
         
         randomPicks = repository.getRandomTracks(20).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
         recentlyPlayed = repository.getRecentlyPlayedTracks(4).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        viewModelScope.launch(Dispatchers.IO) {
+            queueStore.load()
+        }
         homescreenRecommendations = growthState.map { state ->
             if (state is CollectionGrowthUiState.Success) {
                 val newSongs = state.cards.filterIsInstance<GrowthCard.NewSong>()
@@ -1893,6 +1918,43 @@ class MusicViewModel @Inject constructor(
                 }
             }
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+        previousQueueSummary = combine(
+            queueStore.savedQueueFlow,
+            currentlyPlaying,
+            libraryTracks
+        ) { saved, activeTrack, tracks ->
+            val eligible = if (activeTrack == null && saved != null && saved.dismissed && saved.trackIds.isNotEmpty()) {
+                saved
+            } else {
+                null
+            }
+            eligible to tracks.size
+        }
+            .distinctUntilChanged()
+            .map { (saved, _) ->
+                if (saved == null) return@map null
+                withContext(Dispatchers.IO) {
+                    val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
+                    val resolved = com.aeswox.arcmusic.playback.resolveRestoredQueue(
+                        saved = saved,
+                        tracksById = tracksById,
+                        durationOf = { it.durationMs },
+                        isAvailable = { it.filePath.isNotBlank() && java.io.File(it.filePath).exists() }
+                    ) ?: return@withContext null
+                    val activeTrack = resolved.items[resolved.startIndex]
+                    PreviousQueueSummary(
+                        currentTrackTitle = activeTrack.title,
+                        currentTrackArtist = activeTrack.artist,
+                        artworkUrl = activeTrack.artworkUri
+                            ?: activeTrack.albumId?.let { "content://media/external/audio/albumart/$it" },
+                        trackCount = resolved.items.size,
+                        positionMs = resolved.startPositionMs,
+                        durationMs = activeTrack.durationMs
+                    )
+                }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
             
         favoriteTracks = libraryTracks.map { tracks -> tracks.filter { it.isFavorite } }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
         favoriteAlbums = libraryAlbums.map { albums -> albums.filter { it.isFavorite } }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())

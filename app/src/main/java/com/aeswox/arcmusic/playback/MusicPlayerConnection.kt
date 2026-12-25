@@ -2,11 +2,13 @@ package com.aeswox.arcmusic.playback
 
 import android.content.ComponentName
 import android.content.Context
+import android.os.Bundle
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.aeswox.arcmusic.db.MusicRepository
 import com.google.common.util.concurrent.ListenableFuture
@@ -406,6 +408,26 @@ class MusicPlayerConnection @Inject constructor(
         return mediaController?.mediaItemCount ?: 0
     }
     
+    private fun sendSessionCustomCommand(action: String) {
+        val command = SessionCommand(action, Bundle.EMPTY)
+        val controller = mediaController
+        if (controller != null) {
+            controller.sendCustomCommand(command, Bundle.EMPTY)
+        } else {
+            controllerFuture.addListener({
+                mediaController?.sendCustomCommand(command, Bundle.EMPTY)
+            }, ContextCompat.getMainExecutor(context))
+        }
+    }
+
+    fun dismissMiniPlayerToPreviousQueue() {
+        sendSessionCustomCommand(AutoMediaLibraryCallback.ACTION_DISMISS_MINI_PLAYER)
+    }
+
+    fun resumePreviousQueue() {
+        sendSessionCustomCommand(AutoMediaLibraryCallback.ACTION_RESUME_PREVIOUS_QUEUE)
+    }
+
     fun clearQueue() {
         mediaController?.clearMediaItems()
         _currentQueue.value = emptyList()

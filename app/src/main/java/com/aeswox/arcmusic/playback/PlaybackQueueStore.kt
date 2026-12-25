@@ -6,6 +6,9 @@ import androidx.media3.common.Timeline
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
@@ -23,7 +26,8 @@ data class SavedPlaybackQueue(
     val shuffleEnabled: Boolean = false,
     val shuffleOrder: List<Int> = emptyList(),
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
-    val savedAtMs: Long = 0L
+    val savedAtMs: Long = 0L,
+    val dismissed: Boolean = false
 ) {
     companion object {
         const val CURRENT_VERSION = 1
@@ -149,6 +153,8 @@ class PlaybackQueueStore(private val storageFile: File) {
     private val ioLock = Any()
     private val writeSeqGenerator = AtomicLong(0L)
     private var lastAppliedSeq: Long = 0L
+    private val _savedQueueFlow = MutableStateFlow<SavedPlaybackQueue?>(null)
+    val savedQueueFlow: StateFlow<SavedPlaybackQueue?> = _savedQueueFlow.asStateFlow()
     private val adapter = Moshi.Builder()
         .build()
         .adapter(SavedPlaybackQueue::class.java)
@@ -159,7 +165,7 @@ class PlaybackQueueStore(private val storageFile: File) {
         synchronized(ioLock) {
             if (writeSeq < lastAppliedSeq) return
             lastAppliedSeq = writeSeq
-            runCatching {
+            val result = runCatching {
                 val parent = storageFile.parentFile
                 if (parent != null && !parent.exists()) {
                     parent.mkdirs()
@@ -175,17 +181,25 @@ class PlaybackQueueStore(private val storageFile: File) {
                     }
                 }
             }
+            if (result.isSuccess) {
+                _savedQueueFlow.value = snapshot
+            }
         }
     }
 
     fun load(): SavedPlaybackQueue? {
         synchronized(ioLock) {
-            if (!storageFile.exists()) return null
-            return runCatching {
-                val json = storageFile.readText(Charsets.UTF_8)
-                if (json.isBlank()) return@runCatching null
-                adapter.fromJson(json)
-            }.getOrNull()
+            val loaded = if (!storageFile.exists()) {
+                null
+            } else {
+                runCatching {
+                    val json = storageFile.readText(Charsets.UTF_8)
+                    if (json.isBlank()) return@runCatching null
+                    adapter.fromJson(json)
+                }.getOrNull()
+            }
+            _savedQueueFlow.value = loaded
+            return loaded
         }
     }
 
@@ -198,6 +212,7 @@ class PlaybackQueueStore(private val storageFile: File) {
                 if (tempFile.exists()) tempFile.delete()
                 if (storageFile.exists()) storageFile.delete()
             }
+            _savedQueueFlow.value = null
         }
     }
 

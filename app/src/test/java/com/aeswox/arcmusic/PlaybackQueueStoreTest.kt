@@ -205,4 +205,42 @@ class PlaybackQueueStoreTest {
         store.save(olderSnapshot, seq1)
         assertNull(store.load())
     }
+
+    @Test
+    fun storeRoundTripsDismissedFlagAndUpdatesFlow() {
+        val file = File(tempFolder.root, "playback_queue.json")
+        val store = PlaybackQueueStore(file)
+
+        assertNull(store.savedQueueFlow.value)
+
+        val archived = SavedPlaybackQueue(
+            trackIds = listOf("a", "b"),
+            currentIndex = 1,
+            positionMs = 12_000L,
+            dismissed = true
+        )
+        store.save(archived)
+        assertEquals(archived, store.savedQueueFlow.value)
+
+        val reloaded = PlaybackQueueStore(file)
+        assertEquals(true, reloaded.load()?.dismissed)
+        assertEquals(archived, reloaded.savedQueueFlow.value)
+
+        reloaded.clear()
+        assertNull(reloaded.savedQueueFlow.value)
+    }
+
+    @Test
+    fun storeDefaultsDismissedToFalseForLegacyJson() {
+        val file = File(tempFolder.root, "playback_queue.json")
+        file.writeText(
+            """{"version":1,"trackIds":["a"],"currentIndex":0,"positionMs":5000,"shuffleEnabled":false,"shuffleOrder":[],"repeatMode":0,"savedAtMs":1000}""",
+            Charsets.UTF_8
+        )
+        val store = PlaybackQueueStore(file)
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertEquals(false, loaded!!.dismissed)
+        assertEquals(listOf("a"), loaded.trackIds)
+    }
 }

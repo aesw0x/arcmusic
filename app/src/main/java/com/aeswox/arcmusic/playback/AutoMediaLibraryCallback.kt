@@ -47,7 +47,9 @@ class AutoMediaLibraryCallback(
     private val queueStore: PlaybackQueueStore,
     private val onCustomLayoutInvalidated: () -> Unit,
     private val onClientTouchedQueue: () -> Unit = {},
-    private val onPendingResumptionState: (PendingResumptionPlaybackState?) -> Unit = {}
+    private val onPendingResumptionState: (PendingResumptionPlaybackState?) -> Unit = {},
+    private val onDismissMiniPlayer: () -> Unit = {},
+    private val onResumePreviousQueue: () -> Unit = {}
 ) : MediaLibrarySession.Callback {
 
     companion object {
@@ -56,6 +58,8 @@ class AutoMediaLibraryCallback(
         const val ACTION_TOGGLE_FAVORITE = "com.aeswox.arcmusic.auto.TOGGLE_FAVORITE"
         const val ACTION_TOGGLE_SHUFFLE = "com.aeswox.arcmusic.auto.TOGGLE_SHUFFLE"
         const val ACTION_CYCLE_REPEAT = "com.aeswox.arcmusic.auto.CYCLE_REPEAT"
+        const val ACTION_DISMISS_MINI_PLAYER = "com.aeswox.arcmusic.player.DISMISS_MINI_PLAYER"
+        const val ACTION_RESUME_PREVIOUS_QUEUE = "com.aeswox.arcmusic.player.RESUME_PREVIOUS_QUEUE"
 
         private const val MAX_SHUFFLE_QUEUE = 200
         private const val MAX_HOME_SECTION_ITEMS = 15
@@ -119,14 +123,18 @@ class AutoMediaLibraryCallback(
         session: MediaSession,
         controller: MediaSession.ControllerInfo
     ): MediaSession.ConnectionResult {
-        val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+        val builder = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
             .buildUpon()
             .add(SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY))
             .add(SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY))
             .add(SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY))
-            .build()
+        if (controller.packageName == context.packageName) {
+            builder
+                .add(SessionCommand(ACTION_DISMISS_MINI_PLAYER, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_RESUME_PREVIOUS_QUEUE, Bundle.EMPTY))
+        }
         return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-            .setAvailableSessionCommands(sessionCommands)
+            .setAvailableSessionCommands(builder.build())
             .build()
     }
 
@@ -511,6 +519,14 @@ class AutoMediaLibraryCallback(
                     else -> Player.REPEAT_MODE_OFF
                 }
                 onCustomLayoutInvalidated()
+                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
+            ACTION_DISMISS_MINI_PLAYER -> {
+                onDismissMiniPlayer()
+                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
+            ACTION_RESUME_PREVIOUS_QUEUE -> {
+                onResumePreviousQueue()
                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             }
             else -> super.onCustomCommand(session, controller, customCommand, args)

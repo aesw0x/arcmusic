@@ -509,7 +509,9 @@ class PlaybackService : MediaLibraryService() {
             onPendingResumptionState = { state ->
                 pendingResumptionState = state
                 applyPendingResumptionStateIfReady()
-            }
+            },
+            onDismissMiniPlayer = { dismissQueueToPrevious() },
+            onResumePreviousQueue = { resumePreviousQueueAsync() }
         )
 
         mediaSession = MediaLibrarySession.Builder(this, player, libraryCallback)
@@ -677,7 +679,7 @@ class PlaybackService : MediaLibraryService() {
             try {
                 val restored = withContext(Dispatchers.IO) {
                     val saved = queueStore.load() ?: return@withContext null
-                    if (saved.trackIds.isEmpty()) return@withContext null
+                    if (saved.dismissed || saved.trackIds.isEmpty()) return@withContext null
                     val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
                     val resolved = resolveRestoredQueue(
                         saved = saved,
@@ -729,7 +731,95 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun captureCurrentQueueSnapshot(): SavedPlaybackQueue? {
+    private fun dismissQueueToPrevious() {
+        if (isReleasing || player.mediaItemCount == 0) return
+        restoreQueueJob?.cancel()
+        restoreQueueJob = null
+        saveQueueJob?.cancel()
+        saveQueueJob = null
+        positionCheckpointJob?.cancel()
+        positionCheckpointJob = null
+
+        val snapshot = captureCurrentQueueSnapshot(dismissed = true)
+        hadActiveQueueInSession = false
+        pendingResumptionState = null
+        hasFinishedInitialRestore = true
+
+        player.pause()
+        player.stop()
+        player.clearMediaItems()
+
+        if (snapshot != null) {
+            val seq = queueStore.nextWriteSeq()
+            serviceScope.launch(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                queueStore.save(snapshot, seq)
+            }
+        }
+        refreshAutoCustomLayout()
+    }
+
+    private fun resumePreviousQueueAsync() {
+        if (isReleasing) return
+        restoreQueueJob?.cancel()
+        restoreQueueJob = null
+        saveQueueJob?.cancel()
+        saveQueueJob = null
+        clientTouchedQueue = true
+
+        restoreQueueJob = serviceScope.launch {
+            try {
+                val restored = withContext(Dispatchers.IO) {
+                    val saved = queueStore.load() ?: return@withContext null
+                    if (saved.trackIds.isEmpty()) return@withContext null
+                    val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
+                    val resolved = resolveRestoredQueue(
+                        saved = saved,
+                        tracksById = tracksById,
+                        durationOf = { it.durationMs },
+                        isAvailable = { it.filePath.isNotBlank() && File(it.filePath).exists() }
+                    ) ?: return@withContext null
+                    val mediaItems = resolved.items.map { it.toPlaybackMediaItem() }
+                    resolved to mediaItems
+                }
+
+                if (isReleasing) return@launch
+                if (restored != null) {
+                    val (resolved, mediaItems) = restored
+                    if (mediaItems.isNotEmpty()) {
+                        isRestoringQueue = true
+                        try {
+                            player.setMediaItems(mediaItems, resolved.startIndex, resolved.startPositionMs)
+                            hadActiveQueueInSession = true
+                            hasFinishedInitialRestore = true
+                            val shuffleOrder = resolved.shuffleOrder
+                            if (shuffleOrder != null && shuffleOrder.size == mediaItems.size) {
+                                player.setShuffleOrder(
+                                    androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                                        shuffleOrder,
+                                        System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                            player.shuffleModeEnabled = resolved.shuffleEnabled
+                            player.repeatMode = resolved.repeatMode
+                            player.prepare()
+                            player.play()
+                            refreshAutoCustomLayout()
+                        } finally {
+                            isRestoringQueue = false
+                        }
+                        scheduleQueueSave(0L)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e("PlaybackService", "Failed to resume previous playback queue", e)
+            }
+        }
+    }
+
+    private fun captureCurrentQueueSnapshot(dismissed: Boolean = false): SavedPlaybackQueue? {
         val count = player.mediaItemCount
         if (count == 0) return null
         val trackIds = ArrayList<String>(count)
@@ -758,7 +848,8 @@ class PlaybackService : MediaLibraryService() {
             shuffleEnabled = shuffleEnabled,
             shuffleOrder = shuffleOrder,
             repeatMode = player.repeatMode,
-            savedAtMs = System.currentTimeMillis()
+            savedAtMs = System.currentTimeMillis(),
+            dismissed = dismissed
         )
     }
 
