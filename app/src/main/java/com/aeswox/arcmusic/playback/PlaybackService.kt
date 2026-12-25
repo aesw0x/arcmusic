@@ -29,12 +29,17 @@ import com.aeswox.arcmusic.MainActivity
 import com.aeswox.arcmusic.db.MusicRepository
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
+import com.aeswox.arcmusic.playback.AutoMediaCatalog.toPlaybackMediaItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
+import java.io.File
 import com.aeswox.arcmusic.data.SettingsRepository
 
 @AndroidEntryPoint
@@ -63,6 +68,9 @@ class PlaybackService : MediaLibraryService() {
     @Inject
     lateinit var repository: MusicRepository
 
+    @Inject
+    lateinit var queueStore: PlaybackQueueStore
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var mediaSession: MediaLibrarySession? = null
@@ -71,6 +79,13 @@ class PlaybackService : MediaLibraryService() {
     private var ffmpegEac3Enabled: Boolean = false
     private val dolbyTrackGainAnalyzer = DolbyTrackGainAnalyzer()
     private var dolbyGainJob: kotlinx.coroutines.Job? = null
+    private var hasFinishedInitialRestore: Boolean = false
+    private var isRestoringQueue: Boolean = false
+    private var clientTouchedQueue: Boolean = false
+    private var isReleasing: Boolean = false
+    private var saveQueueJob: kotlinx.coroutines.Job? = null
+    private var positionCheckpointJob: kotlinx.coroutines.Job? = null
+    private var restoreQueueJob: kotlinx.coroutines.Job? = null
     private var audioManager: AudioManager? = null
     private var audioDuckingEnabled: Boolean = true
     private var hasAudioFocus: Boolean = false
@@ -219,6 +234,18 @@ class PlaybackService : MediaLibraryService() {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isCurrentlyPlaying = isPlaying
+                positionCheckpointJob?.cancel()
+                positionCheckpointJob = null
+                if (isPlaying) {
+                    positionCheckpointJob = serviceScope.launch {
+                        while (isActive) {
+                            delay(15_000L)
+                            scheduleQueueSave(0L)
+                        }
+                    }
+                } else {
+                    scheduleQueueSave(0L)
+                }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -226,6 +253,8 @@ class PlaybackService : MediaLibraryService() {
                 if (playWhenReady) {
                     if (!requestPlaybackAudioFocus()) {
                         setPlayerPlayingFromFocus(false)
+                    } else {
+                        syncDolbyTrackGainForCurrentItem()
                     }
                 } else {
                     resumeOnFocusGain = false
@@ -233,17 +262,40 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                if (!isRestoringQueue && player.mediaItemCount > 0) {
+                    clientTouchedQueue = true
+                    hasFinishedInitialRestore = true
+                }
+                scheduleQueueSave(300L)
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 refreshAutoCustomLayout()
                 syncDolbyTrackGainForCurrentItem()
+                scheduleQueueSave(250L)
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                ) {
+                    scheduleQueueSave(250L)
+                }
             }
 
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
                 refreshAutoCustomLayout()
+                scheduleQueueSave(200L)
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
                 refreshAutoCustomLayout()
+                scheduleQueueSave(200L)
             }
         })
 
@@ -436,7 +488,12 @@ class PlaybackService : MediaLibraryService() {
             context = this,
             repository = repository,
             serviceScope = serviceScope,
-            onCustomLayoutInvalidated = { refreshAutoCustomLayout() }
+            queueStore = queueStore,
+            onCustomLayoutInvalidated = { refreshAutoCustomLayout() },
+            onClientTouchedQueue = {
+                clientTouchedQueue = true
+                restoreQueueJob?.cancel()
+            }
         )
 
         mediaSession = MediaLibrarySession.Builder(this, player, libraryCallback)
@@ -447,6 +504,8 @@ class PlaybackService : MediaLibraryService() {
         val notificationProvider = androidx.media3.session.DefaultMediaNotificationProvider.Builder(this).build()
         notificationProvider.setSmallIcon(com.aeswox.arcmusic.R.drawable.ic_notification)
         setMediaNotificationProvider(notificationProvider)
+
+        restoreSavedQueueAsync()
 
         serviceScope.launch {
             settingsRepository.skipSilenceEnabled.collectLatest { enabled ->
@@ -533,6 +592,10 @@ class PlaybackService : MediaLibraryService() {
             renderer.setDolbyTrackGain(DEFAULT_DOLBY_TRACK_GAIN)
         }
 
+        if (!player.playWhenReady && !player.isPlaying) {
+            return
+        }
+
         dolbyGainJob = serviceScope.launch(Dispatchers.IO) {
             if (!currentPath.isNullOrBlank() && cached == null) {
                 val gain = dolbyTrackGainAnalyzer.analyzeTrackGain(currentPath)
@@ -576,11 +639,143 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun restoreSavedQueueAsync() {
+        restoreQueueJob = serviceScope.launch {
+            try {
+                val restored = withContext(Dispatchers.IO) {
+                    val saved = queueStore.load() ?: return@withContext null
+                    if (saved.trackIds.isEmpty()) return@withContext null
+                    val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
+                    val resolved = resolveRestoredQueue(
+                        saved = saved,
+                        tracksById = tracksById,
+                        durationOf = { it.durationMs },
+                        isAvailable = { it.filePath.isNotBlank() && File(it.filePath).exists() }
+                    ) ?: return@withContext null
+                    val mediaItems = resolved.items.map { it.toPlaybackMediaItem() }
+                    resolved to mediaItems
+                }
+
+                if (isReleasing || clientTouchedQueue || player.mediaItemCount > 0) {
+                    return@launch
+                }
+
+                if (restored != null) {
+                    val (resolved, mediaItems) = restored
+                    if (mediaItems.isNotEmpty()) {
+                        isRestoringQueue = true
+                        try {
+                            player.setMediaItems(mediaItems, resolved.startIndex, resolved.startPositionMs)
+                            val shuffleOrder = resolved.shuffleOrder
+                            if (shuffleOrder != null && shuffleOrder.size == mediaItems.size) {
+                                player.setShuffleOrder(
+                                    androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                                        shuffleOrder,
+                                        System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                            player.shuffleModeEnabled = resolved.shuffleEnabled
+                            player.repeatMode = resolved.repeatMode
+                            player.prepare()
+                            refreshAutoCustomLayout()
+                        } finally {
+                            isRestoringQueue = false
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e("PlaybackService", "Failed to restore saved playback queue", e)
+            } finally {
+                if (!isReleasing) {
+                    hasFinishedInitialRestore = true
+                }
+            }
+        }
+    }
+
+    private fun captureCurrentQueueSnapshot(): SavedPlaybackQueue? {
+        val count = player.mediaItemCount
+        if (count == 0) return null
+        val trackIds = ArrayList<String>(count)
+        for (i in 0 until count) {
+            val id = player.getMediaItemAt(i).mediaId
+            if (id.isNotBlank()) trackIds.add(id)
+        }
+        if (trackIds.isEmpty()) return null
+        val currentIndex = player.currentMediaItemIndex.coerceIn(0, trackIds.lastIndex)
+        val positionMs = if (player.playbackState == Player.STATE_ENDED) {
+            0L
+        } else {
+            player.currentPosition.coerceAtLeast(0L)
+        }
+        val shuffleEnabled = player.shuffleModeEnabled
+        val shuffleOrder = if (shuffleEnabled && trackIds.size == count) {
+            extractShuffleOrder(player.currentTimeline, count)
+        } else {
+            emptyList()
+        }
+        return SavedPlaybackQueue(
+            version = SavedPlaybackQueue.CURRENT_VERSION,
+            trackIds = trackIds,
+            currentIndex = currentIndex,
+            positionMs = positionMs,
+            shuffleEnabled = shuffleEnabled,
+            shuffleOrder = shuffleOrder,
+            repeatMode = player.repeatMode,
+            savedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun scheduleQueueSave(debounceMs: Long = 300L) {
+        if (!hasFinishedInitialRestore || isRestoringQueue || isReleasing) return
+        saveQueueJob?.cancel()
+        saveQueueJob = serviceScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            if (!hasFinishedInitialRestore || isRestoringQueue || isReleasing) return@launch
+            val snapshot = captureCurrentQueueSnapshot()
+            withContext(Dispatchers.IO) {
+                if (snapshot == null) {
+                    queueStore.clear()
+                } else {
+                    queueStore.save(snapshot)
+                }
+            }
+        }
+    }
+
+    private fun flushQueueSaveSync() {
+        if (!hasFinishedInitialRestore || isRestoringQueue) return
+        saveQueueJob?.cancel()
+        saveQueueJob = null
+        val snapshot = captureCurrentQueueSnapshot()
+        if (snapshot == null) {
+            queueStore.clear()
+        } else {
+            queueStore.save(snapshot)
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        flushQueueSaveSync()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
         return mediaSession
     }
 
     override fun onDestroy() {
+        flushQueueSaveSync()
+        isReleasing = true
+        restoreQueueJob?.cancel()
+        restoreQueueJob = null
+        saveQueueJob?.cancel()
+        saveQueueJob = null
+        positionCheckpointJob?.cancel()
+        positionCheckpointJob = null
         isCurrentlyPlaying = false
         dolbyGainJob?.cancel()
         dolbyGainJob = null

@@ -32,6 +32,9 @@ interface TrackDao {
     @Query("SELECT * FROM tracks WHERE id = :id LIMIT 1")
     suspend fun getTrackById(id: String): Track?
 
+    @Query("SELECT * FROM tracks WHERE id IN (:ids)")
+    suspend fun getTracksByIds(ids: List<String>): List<Track>
+
     @Query("SELECT * FROM tracks")
     fun getAllTracks(): Flow<List<Track>>
 

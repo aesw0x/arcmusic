@@ -77,6 +77,13 @@ class MusicRepository(
     private val CACHE_STALE_MS = 7L * 24 * 60 * 60 * 1000
     fun getAllTracks(): Flow<List<Track>> = trackDao.getAllTracks()
     suspend fun getTrackById(id: String): Track? = trackDao.getTrackById(id)
+
+    suspend fun getTracksByIds(ids: List<String>): List<Track> {
+        if (ids.isEmpty()) return emptyList()
+        val uniqueIds = ids.distinct()
+        if (uniqueIds.size <= 500) return trackDao.getTracksByIds(uniqueIds)
+        return uniqueIds.chunked(500).flatMap { chunk -> trackDao.getTracksByIds(chunk) }
+    }
     suspend fun getTracksMissingDeepMetadata(): List<Track> = trackDao.getTracksMissingDeepMetadata()
     suspend fun updateTrackDeepMetadata(trackId: String, durationMs: Long, sampleRate: Int?, bitDepth: Int?, bitrate: Int?, codec: String?, year: Int?, composer: String?, trackNumber: Int?, discNumber: Int?, hasLyrics: Boolean, isExplicit: Boolean) {
         trackDao.updateTrackDeepMetadata(trackId, durationMs, sampleRate, bitDepth, bitrate, codec, year, composer, trackNumber, discNumber, hasLyrics, isExplicit)

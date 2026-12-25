@@ -36,7 +36,9 @@ class AutoMediaLibraryCallback(
     private val context: Context,
     private val repository: MusicRepository,
     private val serviceScope: CoroutineScope,
-    private val onCustomLayoutInvalidated: () -> Unit
+    private val queueStore: PlaybackQueueStore,
+    private val onCustomLayoutInvalidated: () -> Unit,
+    private val onClientTouchedQueue: () -> Unit = {}
 ) : MediaLibrarySession.Callback {
 
     companion object {
@@ -325,6 +327,7 @@ class AutoMediaLibraryCallback(
         startIndex: Int,
         startPositionMs: Long
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        onClientTouchedQueue()
         // Leave Phone-originated queues completely untouched when URIs are already populated.
         if (mediaItems.isNotEmpty() && mediaItems.all { it.localConfiguration?.uri != null }) {
             return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
@@ -374,6 +377,7 @@ class AutoMediaLibraryCallback(
         controller: MediaSession.ControllerInfo,
         mediaItems: MutableList<MediaItem>
     ): ListenableFuture<MutableList<MediaItem>> {
+        onClientTouchedQueue()
         if (mediaItems.isNotEmpty() && mediaItems.all { it.localConfiguration?.uri != null }) {
             return Futures.immediateFuture(mediaItems)
         }
@@ -416,19 +420,44 @@ class AutoMediaLibraryCallback(
     override fun onPlaybackResumption(
         mediaSession: MediaSession,
         controller: MediaSession.ControllerInfo
-    ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = futureOnIo(
-        fallback = { MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L) }
-    ) {
-        val recent = repository.getRecentlyPlayedTracks(MAX_RESUMPTION_ITEMS).first()
-            .filter { (it.lastPlayedAt ?: 0L) > 0L }
-        val tracks = recent.ifEmpty {
-            repository.getAllTracks().first().take(MAX_RESUMPTION_ITEMS)
+    ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        onClientTouchedQueue()
+        return futureOnIo(
+            fallback = { MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L) }
+        ) {
+            val saved = queueStore.load()
+            if (saved != null && saved.trackIds.isNotEmpty()) {
+                val tracksById = repository.getTracksByIds(saved.trackIds).associateBy { it.id }
+                val resolved = resolveRestoredQueue(
+                    saved = saved,
+                    tracksById = tracksById,
+                    durationOf = { it.durationMs },
+                    isAvailable = { it.filePath.isNotBlank() && java.io.File(it.filePath).exists() }
+                )
+                if (resolved != null && resolved.items.isNotEmpty()) {
+                    serviceScope.launch(Dispatchers.Main) {
+                        mediaSession.player.repeatMode = resolved.repeatMode
+                        mediaSession.player.shuffleModeEnabled = resolved.shuffleEnabled
+                    }
+                    return@futureOnIo MediaSession.MediaItemsWithStartPosition(
+                        resolved.items.map { it.toPlaybackMediaItem() },
+                        resolved.startIndex,
+                        resolved.startPositionMs
+                    )
+                }
+            }
+
+            val recent = repository.getRecentlyPlayedTracks(MAX_RESUMPTION_ITEMS).first()
+                .filter { (it.lastPlayedAt ?: 0L) > 0L }
+            val tracks = recent.ifEmpty {
+                repository.getAllTracks().first().take(MAX_RESUMPTION_ITEMS)
+            }
+            MediaSession.MediaItemsWithStartPosition(
+                tracks.map { it.toPlaybackMediaItem() },
+                0,
+                0L
+            )
         }
-        MediaSession.MediaItemsWithStartPosition(
-            tracks.map { it.toPlaybackMediaItem() },
-            0,
-            0L
-        )
     }
 
     override fun onCustomCommand(

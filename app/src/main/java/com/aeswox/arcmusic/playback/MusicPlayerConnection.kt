@@ -132,6 +132,7 @@ class MusicPlayerConnection @Inject constructor(
                 
                 _deviceMaxVolume.value = it.deviceInfo.maxVolume
                 _deviceVolume.value = it.deviceVolume
+                lastLoggedMediaId = if (it.isPlaying) it.currentMediaItem?.mediaId else null
             }
             // Poll playback position ONLY while actively playing (5Hz); lyric clock interpolates frames smoothly
             scope.launch {
@@ -153,6 +154,26 @@ class MusicPlayerConnection @Inject constructor(
             }
 
         }, ContextCompat.getMainExecutor(context))
+    }
+
+    private fun logPlayStartIfNeeded(mediaItem: MediaItem?, forceRepeat: Boolean = false) {
+        val trackId = mediaItem?.mediaId
+        if (!trackId.isNullOrEmpty() && (trackId != lastLoggedMediaId || forceRepeat)) {
+            lastLoggedMediaId = trackId
+            accumulatedPlayTimeMs = 0L
+            lastPlayStateChangeTimeMs = if (_isPlaying.value) System.currentTimeMillis() else 0L
+            lastLoggedHistoryId = -1L
+            Log.d("PlayHistory", "Logging play start: trackId=$trackId, forceRepeat=$forceRepeat")
+            val targetTrackId = trackId
+            scope.launch(Dispatchers.IO) {
+                val newId = repository.logPlayStart(targetTrackId)
+                withContext(Dispatchers.Main) {
+                    if (lastLoggedMediaId == targetTrackId) {
+                        lastLoggedHistoryId = newId
+                    }
+                }
+            }
+        }
     }
 
     private inner class PlayerListener : Player.Listener {
@@ -212,12 +233,15 @@ class MusicPlayerConnection @Inject constructor(
             _isPlaying.value = isPlaying
             // Mirror to companion so MediaScannerService can check without binding
             PlaybackService.isCurrentlyPlaying = isPlaying
+            if (isPlaying) {
+                logPlayStartIfNeeded(mediaController?.currentMediaItem)
+            }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             _currentlyPlayingItem.value = mediaItem
             _currentMediaItemIndex.value = mediaController?.currentMediaItemIndex ?: -1
-            _currentPosition.value = 0L
+            _currentPosition.value = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
             val dur = mediaController?.duration ?: 0L
             if (dur > 0) {
                 _duration.value = dur
@@ -258,24 +282,19 @@ class MusicPlayerConnection @Inject constructor(
                 }
             }
 
-            // Log a new play-start for every distinct media item (or Repeat-One loop), ignoring queue-edit transitions
-            val trackId = mediaItem?.mediaId
-            val isRepeatSameTrack = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
-            if (!trackId.isNullOrEmpty() && (trackId != lastLoggedMediaId || isRepeatSameTrack)) {
-                lastLoggedMediaId = trackId
-                accumulatedPlayTimeMs = 0L
-                lastPlayStateChangeTimeMs = if (_isPlaying.value) System.currentTimeMillis() else 0L
-                lastLoggedHistoryId = -1L
-                Log.d("PlayHistory", "Logging play start: trackId=$trackId, reason=$reason")
-                val targetTrackId = trackId
-                scope.launch(Dispatchers.IO) {
-                    val newId = repository.logPlayStart(targetTrackId)
-                    withContext(Dispatchers.Main) {
-                        if (lastLoggedMediaId == targetTrackId) {
-                            lastLoggedHistoryId = newId
-                        }
-                    }
-                }
+            // Reset session accumulators; only log play-start when actually playing or intending to play
+            // so restoring a paused queue on cold launch never creates phantom PlayHistory entries.
+            accumulatedPlayTimeMs = 0L
+            lastLoggedHistoryId = -1L
+            lastPlayStateChangeTimeMs = if (_isPlaying.value) System.currentTimeMillis() else 0L
+            val controller = mediaController
+            if (controller?.isPlaying == true || controller?.playWhenReady == true) {
+                logPlayStartIfNeeded(
+                    mediaItem = mediaItem,
+                    forceRepeat = (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+                )
+            } else {
+                lastLoggedMediaId = null
             }
         }
 
@@ -311,6 +330,15 @@ class MusicPlayerConnection @Inject constructor(
                 }
                 _currentQueue.value = items
                 _currentMediaItemIndex.value = controller.currentMediaItemIndex
+                if (!controller.isPlaying) {
+                    _currentPosition.value = controller.currentPosition.coerceAtLeast(0L)
+                    val dur = controller.duration
+                    if (dur > 0) {
+                        _duration.value = dur
+                    } else if (controller.currentMediaItem != null) {
+                        _duration.value = controller.currentMediaItem?.mediaMetadata?.extras?.getLong("durationMs") ?: 0L
+                    }
+                }
             }
         }
     }

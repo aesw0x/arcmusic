@@ -2038,11 +2038,14 @@ class MusicViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            musicPlayerConnection.currentlyPlayingItem.collect { mediaItem ->
+            musicPlayerConnection.currentlyPlayingItem.collectLatest { mediaItem ->
                 if (mediaItem != null) {
                     var currentTrack = randomPicks.value.find { it.id == mediaItem.mediaId }
                         ?: recentlyPlayed.value.find { it.id == mediaItem.mediaId }
                         ?: libraryTracks.value.find { it.id == mediaItem.mediaId }
+                        ?: kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            repository.getTrackById(mediaItem.mediaId)
+                        }
                         
                     if (currentTrack == null) {
                         val artworkUriStr = mediaItem.mediaMetadata.artworkUri?.toString()
@@ -2076,7 +2079,10 @@ class MusicViewModel @Inject constructor(
                             remoteId = null
                         )
                     }
-                    if (_currentlyPlaying.value?.id != currentTrack.id) {
+                    val existing = _currentlyPlaying.value
+                    val shouldReplace = existing?.id != currentTrack.id ||
+                        (existing.filePath.isBlank() && currentTrack.filePath.isNotBlank())
+                    if (shouldReplace) {
                         _currentlyPlaying.value = currentTrack
                     }
                 } else {
@@ -2096,6 +2102,7 @@ class MusicViewModel @Inject constructor(
                 if (currentQueueSize == 0) return@collect
 
                 if (currentIndex == currentQueueSize - 1 &&
+                    musicPlayerConnection.isPlaying.value &&
                     autoplayEnabled.value &&
                     musicPlayerConnection.repeatMode.value != androidx.media3.common.Player.REPEAT_MODE_ALL
                 ) {
